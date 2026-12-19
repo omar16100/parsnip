@@ -684,3 +684,118 @@ fn c4_remote_search_gives_the_same_output_as_local_search() {
         assert_eq!(&remote_output, expected, "search {args:?}");
     }
 }
+
+// ── C5: the project of each search result ──────────────────────────────────────
+
+/// One entity name in two projects, and a third entity in one of them.
+fn two_project_fixture() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    for (project, name, tag) in [
+        ("home", "router", "net"),
+        ("work", "router", "net"),
+        ("work", "switch", "net"),
+    ] {
+        stdout_of(local(dir.path()).args([
+            "-p",
+            project,
+            "entity",
+            "add",
+            name,
+            "--type",
+            "device",
+            "-o",
+            "network hardware",
+            "--tag",
+            tag,
+        ]));
+    }
+    dir
+}
+
+#[test]
+fn c5_all_projects_table_shows_the_project_of_each_result() {
+    let dir = two_project_fixture();
+
+    let table = stdout_of(local(dir.path()).args(["search", "router", "--all-projects"]));
+    let mut lines: Vec<&str> = table.lines().collect();
+    assert_eq!(
+        lines.remove(0),
+        "Search results for 'router' in all projects (2 found):"
+    );
+    lines.sort();
+    assert_eq!(
+        lines,
+        [
+            "  router (device) [net] @home",
+            "  router (device) [net] @work"
+        ]
+    );
+
+    // A search by tag only has the same suffix.
+    let table = stdout_of(local(dir.path()).args(["search", "--tag", "net", "--all-projects"]));
+    assert!(table.contains("  switch (device) [net] @work\n"), "{table}");
+}
+
+#[test]
+fn c5_one_project_table_has_no_project_suffix() {
+    let dir = two_project_fixture();
+    let table = stdout_of(local(dir.path()).args(["-p", "work", "search", "router"]));
+    assert_eq!(
+        table,
+        "Search results for 'router' in work (1 found):\n  router (device) [net]\n"
+    );
+}
+
+#[test]
+fn c5_json_search_output_has_the_project_of_each_result() {
+    let dir = two_project_fixture();
+
+    let view =
+        json_of(local(dir.path()).args(["--format", "json", "search", "router", "--all-projects"]));
+    let mut projects: Vec<&str> = view["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["project"].as_str().expect("project field"))
+        .collect();
+    projects.sort();
+    assert_eq!(projects, ["home", "work"]);
+
+    let view =
+        json_of(local(dir.path()).args(["--format", "json", "-p", "work", "search", "switch"]));
+    assert_eq!(view["results"][0]["name"], "switch");
+    assert_eq!(view["results"][0]["project"], "work");
+}
+
+#[test]
+fn c5_csv_search_output_has_a_project_column() {
+    let dir = two_project_fixture();
+
+    let csv = stdout_of(local(dir.path()).args([
+        "--format",
+        "csv",
+        "search",
+        "router",
+        "--all-projects",
+    ]));
+    let mut lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(lines.remove(0), "name,type,tags,project");
+    lines.sort();
+    assert_eq!(lines, ["router,device,net,home", "router,device,net,work"]);
+
+    let csv =
+        stdout_of(local(dir.path()).args(["--format", "csv", "-p", "home", "search", "router"]));
+    assert_eq!(csv, "name,type,tags,project\nrouter,device,net,home\n");
+}
+
+#[test]
+fn c5_remote_all_projects_search_shows_the_projects() {
+    let dir = two_project_fixture();
+    let local_table = stdout_of(local(dir.path()).args(["search", "router", "--all-projects"]));
+
+    let daemon = start_daemon(dir.path(), None);
+    let remote_table = stdout_of(remote(&daemon.url).args(["search", "router", "--all-projects"]));
+    assert!(remote_table.contains(" @home\n"), "{remote_table}");
+    assert!(remote_table.contains(" @work\n"), "{remote_table}");
+    assert_eq!(remote_table, local_table);
+}

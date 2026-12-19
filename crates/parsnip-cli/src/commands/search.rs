@@ -196,10 +196,46 @@ async fn render_results(
         by_entity.entry(rel.to_name.as_str()).or_default().push(rel);
     }
 
+    // The project names for a search in all projects: one call for all results. A search
+    // in one project knows its name already.
+    let project_names: HashMap<ProjectId, String> =
+        if args.all_projects && !display_results.is_empty() {
+            ctx.storage
+                .get_all_projects()
+                .await?
+                .into_iter()
+                .map(|p| (p.id, p.name))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+    // An entity can have a project id that no project has (an old database can have such
+    // rows). Then the result shows the id, and one log line gives the number of them.
+    let unknown_projects = display_results
+        .iter()
+        .filter(|e| args.all_projects && !project_names.contains_key(&e.project_id))
+        .count();
+    if unknown_projects > 0 {
+        tracing::warn!(
+            "{} results have a project id that no project has. The output shows the id.",
+            unknown_projects
+        );
+    }
+    let project_of = |entity: &parsnip_core::Entity| -> String {
+        if !args.all_projects {
+            return cli.project.clone();
+        }
+        project_names
+            .get(&entity.project_id)
+            .cloned()
+            .unwrap_or_else(|| entity.project_id.to_string())
+    };
+
     let view = SearchView {
         query: args.query.clone(),
         tags: args.tag.clone(),
         scope: scope.to_string(),
+        show_project: args.all_projects,
         results: display_results
             .iter()
             .map(|entity| {
@@ -231,6 +267,7 @@ async fn render_results(
                     name: entity.name.clone(),
                     entity_type: entity.entity_type.0.clone(),
                     tags: entity.tags.clone(),
+                    project: project_of(entity),
                     relations,
                 }
             })

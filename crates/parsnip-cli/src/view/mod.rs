@@ -165,6 +165,9 @@ pub struct SearchHit {
     #[serde(rename = "entityType")]
     pub entity_type: String,
     pub tags: Vec<String>,
+    /// The name of the project that has the entity. When no project has the id of the
+    /// entity, this is the id.
+    pub project: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub relations: Vec<SearchHitRelation>,
 }
@@ -186,6 +189,10 @@ pub struct SearchView {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
     pub scope: String,
+    /// True for a search in all projects. Then the table shows the project of each result.
+    /// A search in one project keeps the table of 0.2.0.
+    #[serde(skip)]
+    pub show_project: bool,
     pub results: Vec<SearchHit>,
 }
 
