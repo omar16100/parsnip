@@ -1,6 +1,7 @@
 //! Storage backend trait definitions
 
 use crate::error::StorageResult;
+use crate::mutation::{EntityMutation, EntityMutationOutcome};
 use async_trait::async_trait;
 use parsnip_core::{Entity, Graph, Project, ProjectId, Relation};
 
@@ -35,6 +36,22 @@ pub trait StorageBackend: Send + Sync {
 
     /// Delete an entity
     async fn delete_entity(&self, name: &str, project_id: &ProjectId) -> StorageResult<()>;
+
+    /// Change one entity in one step: read it, apply the mutation, save it.
+    ///
+    /// Use this in place of `get_entity` followed by `save_entity`. Through a daemon the
+    /// two calls of two clients can mix, and one change is lost.
+    ///
+    /// The default is a plain read, change and save with no lock. That is correct for a
+    /// process that is the only user of its database. The storage RPC dispatcher calls it
+    /// under a lock, and `RemoteStorage` sends it to the daemon as one request
+    /// (`storage/mutate_entity`) when the daemon has that method.
+    async fn mutate_entity(
+        &self,
+        mutation: &EntityMutation,
+    ) -> StorageResult<EntityMutationOutcome> {
+        crate::mutation::read_modify_write(self, mutation).await
+    }
 
     // ─────────────────────────────────────────────────────────────────────────
     // Relation Operations

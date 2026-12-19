@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use super::protocol::{method, GraphPayload, WireError};
 use crate::error::{StorageError, StorageResult};
+use crate::mutation::{EntityMutation, EntityMutationOutcome};
 use crate::traits::StorageBackend;
 
 /// Largest number of items sent in one batch request.
@@ -383,6 +384,9 @@ impl RpcTransport for HttpTransport {
 /// The capability of a daemon whose `search/query` has the search of 0.3.0.
 pub const CAPABILITY_SEARCH_V2: &str = "search/v2";
 
+/// The capability of a daemon that has `storage/mutate_entity`.
+pub const CAPABILITY_STORAGE_V2: &str = "storage/v2";
+
 /// A [`StorageBackend`] backed by a remote daemon.
 pub struct RemoteStorage {
     transport: Arc<dyn RpcTransport>,
@@ -449,7 +453,10 @@ impl RemoteStorage {
     /// The transport goes to a dispatcher of this version, so the storage has all
     /// capabilities that this client knows.
     pub fn with_transport(transport: Arc<dyn RpcTransport>) -> Self {
-        Self::with_transport_and_capabilities(transport, &["storage/v1", CAPABILITY_SEARCH_V2])
+        Self::with_transport_and_capabilities(
+            transport,
+            &["storage/v1", CAPABILITY_STORAGE_V2, CAPABILITY_SEARCH_V2],
+        )
     }
 
     /// Build over an arbitrary transport, as a daemon with these capabilities.
@@ -567,6 +574,26 @@ impl StorageBackend for RemoteStorage {
             )
             .await?,
         )
+    }
+
+    /// One request, so that the daemon does the read and the save under its lock.
+    ///
+    /// A daemon with no `storage/v2` does not have the method. For it the client does the
+    /// read and the save in separate requests, as clients did before 0.3.0. That path can
+    /// lose a change when two clients change one entity at the same time.
+    async fn mutate_entity(
+        &self,
+        mutation: &EntityMutation,
+    ) -> StorageResult<EntityMutationOutcome> {
+        if self.has_capability(CAPABILITY_STORAGE_V2) {
+            let params = serde_json::to_value(mutation)?;
+            return decode(self.call(method::MUTATE_ENTITY, params).await?);
+        }
+        tracing::debug!(
+            entity = %mutation.name,
+            "the daemon has no {CAPABILITY_STORAGE_V2}: read and save in separate requests"
+        );
+        crate::mutation::read_modify_write(self, mutation).await
     }
 
     async fn get_all_entities(&self, project_id: &ProjectId) -> StorageResult<Vec<Entity>> {

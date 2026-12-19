@@ -21,6 +21,7 @@ use super::protocol::{
     ProjectIdOnlyParams, ProjectIdParams, RelationsParams, SaveEntityParams, SaveGraphParams,
     SaveProjectParams, SaveRelationParams,
 };
+use crate::mutation::EntityMutation;
 use crate::traits::StorageBackend;
 
 /// Dispatches storage RPC methods against a local backend.
@@ -30,6 +31,9 @@ use crate::traits::StorageBackend;
 pub struct StorageDispatcher<S: StorageBackend + ?Sized> {
     backend: Arc<S>,
     project_create_lock: tokio::sync::Mutex<()>,
+    /// Held for the read and the save of `storage/mutate_entity`, so that the mutations
+    /// of two clients cannot mix.
+    entity_mutation_lock: tokio::sync::Mutex<()>,
 }
 
 impl<S: StorageBackend + ?Sized> StorageDispatcher<S> {
@@ -37,6 +41,7 @@ impl<S: StorageBackend + ?Sized> StorageDispatcher<S> {
         Self {
             backend,
             project_create_lock: tokio::sync::Mutex::new(()),
+            entity_mutation_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -104,6 +109,17 @@ impl<S: StorageBackend + ?Sized> StorageDispatcher<S> {
                     .await
                     .map_err(wire)?;
                 ok(())
+            }
+
+            method::MUTATE_ENTITY => {
+                let mutation: EntityMutation = parse(params)?;
+                // One lock for all entity mutations of this daemon. Without it two
+                // clients each read the same entity and each save their copy, and one
+                // change is lost. The existing methods `get_entity` and `save_entity`
+                // do not take this lock: a client that uses them (an older client) can
+                // still lose a change.
+                let _guard = self.entity_mutation_lock.lock().await;
+                ok(b.mutate_entity(&mutation).await.map_err(wire)?)
             }
 
             // ── Relations ───────────────────────────────────────────────────────────
@@ -448,5 +464,74 @@ mod tests {
             .await
             .unwrap();
         assert!(after.is_null());
+    }
+
+    #[tokio::test]
+    async fn mutate_entity_gives_its_outcome_as_tagged_json() {
+        let d = dispatcher();
+        let project = d.get_or_create_project("default").await.unwrap();
+
+        let created = d
+            .dispatch(
+                method::MUTATE_ENTITY,
+                serde_json::json!({
+                    "project_id": project.id,
+                    "name": "x",
+                    "create": {"entity_type": "note"},
+                    "add_observations": ["first"],
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created, serde_json::json!({"outcome": "created"}));
+
+        let exists = d
+            .dispatch(
+                method::MUTATE_ENTITY,
+                serde_json::json!({
+                    "project_id": project.id,
+                    "name": "x",
+                    "create": {"entity_type": "note"},
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exists, serde_json::json!({"outcome": "already_exists"}));
+
+        let updated = d
+            .dispatch(
+                method::MUTATE_ENTITY,
+                serde_json::json!({
+                    "project_id": project.id,
+                    "name": "x",
+                    "add_tags": ["t"],
+                    "remove_tags": ["absent"],
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            updated,
+            serde_json::json!({
+                "outcome": "updated",
+                "changes": ["added tag: t"],
+                "missing_tags": ["absent"],
+            })
+        );
+
+        let missing = d
+            .dispatch(
+                method::MUTATE_ENTITY,
+                serde_json::json!({"project_id": project.id, "name": "absent"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing, serde_json::json!({"outcome": "not_found"}));
+
+        let err = d
+            .dispatch(method::MUTATE_ENTITY, serde_json::json!({"name": "x"}))
+            .await
+            .expect_err("a mutation with no project id must be refused");
+        assert_eq!(err.kind, "InvalidParams");
     }
 }

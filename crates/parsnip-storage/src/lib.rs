@@ -7,6 +7,7 @@
 
 pub mod error;
 pub mod migration;
+pub mod mutation;
 pub mod remote;
 pub mod traits;
 
@@ -20,6 +21,7 @@ pub mod memory;
 
 pub use error::{StorageError, StorageResult};
 pub use migration::{Migratable, SchemaVersion, CURRENT_VERSION};
+pub use mutation::{EntityCreate, EntityMutation, EntityMutationOutcome};
 pub use remote::{StorageDispatcher, WireError};
 pub use traits::StorageBackend;
 

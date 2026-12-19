@@ -8,7 +8,8 @@ use crate::view::{
     emit, EntityDetailView, EntityListView, EntityRow, MutationView, ObservationRow,
 };
 use crate::{AppContext, Cli};
-use parsnip_core::{Entity, ProjectId};
+use parsnip_core::ProjectId;
+use parsnip_storage::{EntityMutation, EntityMutationOutcome};
 
 #[derive(Args)]
 pub struct EntityArgs {
@@ -111,31 +112,33 @@ pub async fn run(args: &EntityArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
         } => {
             let project_id = get_project_id(&cli.project, ctx).await?;
 
-            // `save_entity` replaces an entity that has the same name. Agents called
-            // `entity add` two times for one name and lost the first observations with
-            // no message, so a replace needs the explicit flag.
-            if !replace && ctx.storage.get_entity(name, &project_id).await?.is_some() {
-                tracing::info!(
-                    "Entity '{}' is in project '{}' and --replace is not set",
-                    name,
-                    cli.project
-                );
-                return Err(refused(&format!(
-                    "Entity '{}' already exists in project '{}'. Use 'parsnip entity \
-                     observe' to add an observation, or --replace to replace it.",
-                    name, cli.project
-                )));
-            }
+            // One storage call does the check and the save. As two calls (get, then save),
+            // two clients that add one name at the same time each saw no entity and each
+            // saved their own: the two said "Created entity", and one entity was lost.
+            //
+            // Without `--replace` an entity with the same name is not replaced. Agents
+            // called `entity add` two times for one name and lost the first observations
+            // with no message.
+            let mut mutation = EntityMutation::create(project_id, name, r#type.as_str(), *replace);
+            mutation.add_observations = obs.clone();
+            mutation.add_tags = tag.clone();
 
-            let mut entity = Entity::new(project_id, name, r#type.as_str());
-            for observation in obs {
-                entity.add_observation(observation);
+            match ctx.storage.mutate_entity(&mutation).await? {
+                EntityMutationOutcome::Created => {}
+                EntityMutationOutcome::AlreadyExists => {
+                    tracing::info!(
+                        "Entity '{}' is in project '{}' and --replace is not set",
+                        name,
+                        cli.project
+                    );
+                    return Err(refused(&format!(
+                        "Entity '{}' already exists in project '{}'. Use 'parsnip entity \
+                         observe' to add an observation, or --replace to replace it.",
+                        name, cli.project
+                    )));
+                }
+                other => anyhow::bail!("unexpected result of the entity change: {other:?}"),
             }
-            for t in tag {
-                entity.add_tag(t);
-            }
-
-            ctx.storage.save_entity(&entity).await?;
             tracing::info!("Created entity: {} (type: {})", name, r#type);
 
             let mut details: Vec<String> = obs.iter().map(|o| format!("  - {}", o)).collect();
@@ -250,19 +253,22 @@ pub async fn run(args: &EntityArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
         EntityCommands::Observe { name, content } => {
             let project_id = project_for_entity(ctx, &cli.project, "Entity", name).await?;
 
-            match ctx.storage.get_entity(name, &project_id).await? {
-                Some(mut entity) => {
-                    entity.add_observation(content);
-                    ctx.storage.save_entity(&entity).await?;
+            // One storage call reads the entity, adds the observation and saves it.
+            let mut mutation = EntityMutation::update(project_id, name);
+            mutation.add_observations = vec![content.clone()];
+
+            match ctx.storage.mutate_entity(&mutation).await? {
+                EntityMutationOutcome::Updated { .. } => {
                     tracing::info!("Added observation to entity: {}", name);
                     emit(
                         &MutationView::new(format!("Added observation to {}: {}", name, content)),
                         cli.format,
                     )?;
                 }
-                None => {
+                EntityMutationOutcome::NotFound => {
                     return Err(entity_not_found(ctx, &cli.project, "Entity", name).await);
                 }
+                other => anyhow::bail!("unexpected result of the entity change: {other:?}"),
             }
         }
         EntityCommands::Update {
@@ -274,44 +280,29 @@ pub async fn run(args: &EntityArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
         } => {
             let project_id = project_for_entity(ctx, &cli.project, "Entity", name).await?;
 
-            match ctx.storage.get_entity(name, &project_id).await? {
-                Some(mut entity) => {
-                    let mut changes = Vec::new();
+            // One storage call reads the entity, applies all changes and saves it.
+            let mutation = EntityMutation {
+                add_observations: add_obs.clone(),
+                add_tags: add_tag.clone(),
+                remove_tags: remove_tag.clone(),
+                set_type: set_type.clone(),
+                ..EntityMutation::update(project_id, name)
+            };
 
-                    // Add observations
-                    for obs in add_obs {
-                        entity.add_observation(obs);
-                        changes.push(format!("added observation: {}", obs));
-                    }
-
-                    // Add tags
-                    for tag in add_tag {
-                        entity.add_tag(tag);
-                        changes.push(format!("added tag: {}", tag));
-                    }
-
-                    // Remove tags
-                    for tag in remove_tag {
-                        if entity.remove_tag(tag) {
-                            changes.push(format!("removed tag: {}", tag));
-                        } else {
-                            // On stderr: stdout has the result, which can be JSON.
-                            errln!("Tag '{}' not found on entity", tag);
-                        }
-                    }
-
-                    // Set type
-                    if let Some(new_type) = set_type {
-                        entity.entity_type = parsnip_core::EntityType::new(new_type);
-                        changes.push(format!("set type: {}", new_type));
+            match ctx.storage.mutate_entity(&mutation).await? {
+                EntityMutationOutcome::Updated {
+                    changes,
+                    missing_tags,
+                } => {
+                    for tag in &missing_tags {
+                        // On stderr: stdout has the result, which can be JSON.
+                        errln!("Tag '{}' not found on entity", tag);
                     }
 
                     if changes.is_empty() {
                         outln!("No changes specified")?;
                         return Ok(());
                     }
-
-                    ctx.storage.save_entity(&entity).await?;
                     tracing::info!("Updated entity '{}': {:?}", name, changes);
 
                     emit(
@@ -322,9 +313,10 @@ pub async fn run(args: &EntityArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
                         cli.format,
                     )?;
                 }
-                None => {
+                EntityMutationOutcome::NotFound => {
                     return Err(entity_not_found(ctx, &cli.project, "Entity", name).await);
                 }
+                other => anyhow::bail!("unexpected result of the entity change: {other:?}"),
             }
         }
     }

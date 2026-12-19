@@ -562,7 +562,7 @@ fn f6_search_with_no_mode_uses_hybrid_on_a_current_daemon() {
 }
 
 #[test]
-fn f6_real_daemon_has_the_capability_search_v2() {
+fn f6_real_daemon_has_the_new_capabilities() {
     let dir = TempDir::new().unwrap();
     add_note(dir.path(), "relearning", "notes about memory");
     let daemon = start_daemon(dir.path(), None);
@@ -580,6 +580,7 @@ fn f6_real_daemon_has_the_capability_search_v2() {
         .map(|c| c.as_str().unwrap())
         .collect();
     assert!(capabilities.contains(&"search/v2"), "{capabilities:?}");
+    assert!(capabilities.contains(&"storage/v2"), "{capabilities:?}");
     assert!(capabilities.contains(&"search/v1"), "{capabilities:?}");
     assert!(capabilities.contains(&"storage/v1"), "{capabilities:?}");
 
@@ -874,4 +875,305 @@ fn f8_limit_above_100_gives_more_than_100_results() {
             "remote, mode {mode}"
         );
     }
+}
+
+// ── F9: atomic entity changes ──────────────────────────────────────────────────
+
+/// Run one command for each argument list at the same time. Give the results in the
+/// order of the input.
+fn run_in_parallel(url: &str, commands: Vec<Vec<String>>) -> Vec<Finished> {
+    let handles: Vec<_> = commands
+        .into_iter()
+        .map(|args| {
+            let url = url.to_string();
+            std::thread::spawn(move || finish(remote(&url).args(&args)))
+        })
+        .collect();
+    handles.into_iter().map(|h| h.join().unwrap()).collect()
+}
+
+fn entity_json(cmd: &mut Command, name: &str) -> serde_json::Value {
+    let out = stdout_of(cmd.args(["--format", "json", "entity", "get", name]));
+    serde_json::from_str(&out).unwrap_or_else(|e| panic!("not JSON ({e}): {out}"))
+}
+
+fn strings(value: &serde_json::Value, field: Option<&str>) -> Vec<String> {
+    let mut list: Vec<String> = value
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|item| match field {
+            Some(field) => item[field].as_str().unwrap().to_string(),
+            None => item.as_str().unwrap().to_string(),
+        })
+        .collect();
+    list.sort();
+    list
+}
+
+/// The CLI read the entity and saved it in two requests. Two clients that did this at the
+/// same time each saved their copy, and one observation was lost: 20 parallel
+/// `entity observe` kept 4 observations.
+#[test]
+fn f9_parallel_entity_observe_keeps_each_observation() {
+    let dir = TempDir::new().unwrap();
+    let daemon = start_daemon(dir.path(), None);
+    stdout_of(remote(&daemon.url).args(["entity", "add", "target", "--type", "note"]));
+
+    let commands = (0..20)
+        .map(|i| {
+            ["entity", "observe", "target"]
+                .iter()
+                .map(|s| s.to_string())
+                .chain([format!("obs {i:02}")])
+                .collect()
+        })
+        .collect();
+    for result in run_in_parallel(&daemon.url, commands) {
+        assert_exit(&result, 0);
+    }
+
+    let detail = entity_json(&mut remote(&daemon.url), "target");
+    let expected: Vec<String> = (0..20).map(|i| format!("obs {i:02}")).collect();
+    assert_eq!(strings(&detail["observations"], Some("content")), expected);
+}
+
+#[test]
+fn f9_parallel_entity_update_keeps_each_change() {
+    let dir = TempDir::new().unwrap();
+    let daemon = start_daemon(dir.path(), None);
+    stdout_of(remote(&daemon.url).args(["entity", "add", "target", "--type", "note"]));
+
+    let commands = (0..12)
+        .map(|i| {
+            vec![
+                "entity".to_string(),
+                "update".to_string(),
+                "target".to_string(),
+                "--add-tag".to_string(),
+                format!("tag{i:02}"),
+                "--add-obs".to_string(),
+                format!("fact {i:02}"),
+            ]
+        })
+        .collect();
+    for result in run_in_parallel(&daemon.url, commands) {
+        assert_exit(&result, 0);
+    }
+
+    let detail = entity_json(&mut remote(&daemon.url), "target");
+    let tags: Vec<String> = (0..12).map(|i| format!("tag{i:02}")).collect();
+    let facts: Vec<String> = (0..12).map(|i| format!("fact {i:02}")).collect();
+    assert_eq!(strings(&detail["tags"], None), tags);
+    assert_eq!(strings(&detail["observations"], Some("content")), facts);
+}
+
+/// 10 parallel `entity add dup` printed `Created entity` 6 times: each client saw no
+/// entity and then saved its own.
+#[test]
+fn f9_parallel_entity_add_creates_the_entity_one_time() {
+    let dir = TempDir::new().unwrap();
+    let daemon = start_daemon(dir.path(), None);
+    // The project exists, so the test is of the entity and not of the project.
+    stdout_of(remote(&daemon.url).args(["entity", "add", "seed", "--type", "note"]));
+
+    let commands = (0..10)
+        .map(|i| {
+            vec![
+                "entity".to_string(),
+                "add".to_string(),
+                "dup".to_string(),
+                "--type".to_string(),
+                "note".to_string(),
+                "-o".to_string(),
+                format!("from client {i}"),
+            ]
+        })
+        .collect();
+    let results = run_in_parallel(&daemon.url, commands);
+
+    let created: Vec<&Finished> = results.iter().filter(|r| r.code == Some(0)).collect();
+    let refused: Vec<&Finished> = results.iter().filter(|r| r.code == Some(1)).collect();
+    assert_eq!(created.len(), 1, "exactly one client creates the entity");
+    assert_eq!(refused.len(), 9, "the other clients get \"already exists\"");
+    assert!(created[0]
+        .stdout
+        .starts_with("Created entity: dup (type: note)"));
+    for result in &refused {
+        assert!(
+            result
+                .stdout
+                .starts_with("Entity 'dup' already exists in project 'default'."),
+            "{}",
+            result.stdout
+        );
+        assert!(!result.stderr.contains("Error:"), "{}", result.stderr);
+    }
+
+    // The entity has the observation of the one client that created it.
+    let detail = entity_json(&mut remote(&daemon.url), "dup");
+    let observations = strings(&detail["observations"], Some("content"));
+    assert_eq!(observations.len(), 1, "{observations:?}");
+    assert!(created[0].stdout.contains(&observations[0]));
+}
+
+#[test]
+fn f9_replace_and_the_other_results_are_as_before() {
+    let dir = TempDir::new().unwrap();
+    let daemon = start_daemon(dir.path(), None);
+    let url = &daemon.url;
+    stdout_of(remote(url).args([
+        "entity", "add", "x", "--type", "note", "-o", "first", "--tag", "old",
+    ]));
+
+    // --replace still replaces.
+    let replaced = stdout_of(remote(url).args([
+        "entity",
+        "add",
+        "x",
+        "--type",
+        "other",
+        "-o",
+        "second",
+        "--replace",
+    ]));
+    assert_eq!(replaced, "Created entity: x (type: other)\n  - second\n");
+    let detail = entity_json(&mut remote(url), "x");
+    assert_eq!(detail["entityType"], "other");
+    assert_eq!(
+        strings(&detail["observations"], Some("content")),
+        ["second"]
+    );
+    assert_eq!(strings(&detail["tags"], None), Vec::<String>::new());
+
+    // observe and update print what they printed before.
+    let observed = stdout_of(remote(url).args(["entity", "observe", "x", "third"]));
+    assert_eq!(observed, "Added observation to x: third\n");
+    let updated = finish(remote(url).args([
+        "entity",
+        "update",
+        "x",
+        "--add-obs",
+        "fourth",
+        "--add-tag",
+        "new",
+        "--remove-tag",
+        "absent",
+        "--set-type",
+        "final",
+    ]));
+    assert_exit(&updated, 0);
+    assert_eq!(
+        updated.stdout,
+        "Updated entity 'x':\n  - added observation: fourth\n  - added tag: new\n  - set type: final\n"
+    );
+    assert_eq!(updated.stderr, "Tag 'absent' not found on entity\n");
+    let removed = stdout_of(remote(url).args(["entity", "update", "x", "--remove-tag", "new"]));
+    assert_eq!(removed, "Updated entity 'x':\n  - removed tag: new\n");
+
+    let detail = entity_json(&mut remote(url), "x");
+    assert_eq!(detail["entityType"], "final");
+    assert_eq!(
+        strings(&detail["observations"], Some("content")),
+        ["fourth", "second", "third"]
+    );
+
+    // "not found" and "no changes" are as before.
+    let result = finish(remote(url).args(["entity", "observe", "absent", "a fact"]));
+    assert_exit(&result, 1);
+    assert_eq!(
+        result.stdout,
+        "Entity 'absent' not found in project 'default'\n"
+    );
+    let result = finish(remote(url).args(["entity", "update", "x"]));
+    assert_exit(&result, 0);
+    assert_eq!(result.stdout, "No changes specified\n");
+}
+
+/// The local database has the same results: one function has the logic.
+#[test]
+fn f9_local_mode_has_the_same_results() {
+    let dir = TempDir::new().unwrap();
+    add_note(dir.path(), "x", "first");
+
+    let result = finish(local(dir.path()).args(["entity", "add", "x", "--type", "note"]));
+    assert_exit(&result, 1);
+    assert!(
+        result.stdout.contains("already exists"),
+        "{}",
+        result.stdout
+    );
+
+    stdout_of(local(dir.path()).args(["entity", "observe", "x", "second"]));
+    stdout_of(local(dir.path()).args([
+        "entity",
+        "update",
+        "x",
+        "--add-tag",
+        "t",
+        "--add-obs",
+        "third",
+    ]));
+    let detail = entity_json(&mut local(dir.path()), "x");
+    assert_eq!(
+        strings(&detail["observations"], Some("content")),
+        ["first", "second", "third"]
+    );
+    assert_eq!(strings(&detail["tags"], None), ["t"]);
+}
+
+/// The requests of `entity observe` to a daemon: one `storage/mutate_entity` when the
+/// daemon has `storage/v2`, and the old read and save requests when it is older.
+#[test]
+fn f9_client_uses_the_new_method_only_when_the_daemon_has_it() {
+    use parsnip_core::{Entity, Project};
+
+    let project = Project::new("default");
+    let entity = Entity::new(project.id.clone(), "x", "note");
+    let handler = move |method: &str, _: &serde_json::Value| match method {
+        "storage/get_project" | "storage/get_or_create_project" => {
+            serde_json::to_value(&project).unwrap()
+        }
+        "storage/get_entity" => serde_json::to_value(&entity).unwrap(),
+        "storage/mutate_entity" => {
+            serde_json::json!({"outcome": "updated", "changes": ["added observation: a fact"]})
+        }
+        _ => serde_json::Value::Null,
+    };
+
+    let old = FakeDaemon::start(&["storage/v1", "search/v1"], None, handler.clone());
+    let result = finish(remote(&old.url).args(["entity", "observe", "x", "a fact"]));
+    assert_exit(&result, 0);
+    assert_eq!(result.stdout, "Added observation to x: a fact\n");
+    assert_eq!(
+        old.accepted_methods(),
+        [
+            "storage/get_project",
+            "storage/get_entity",
+            "storage/save_entity"
+        ]
+    );
+
+    let current = FakeDaemon::start(
+        &["storage/v1", "search/v1", "search/v2", "storage/v2"],
+        None,
+        handler,
+    );
+    let result = finish(remote(&current.url).args(["entity", "observe", "x", "a fact"]));
+    assert_exit(&result, 0);
+    assert_eq!(result.stdout, "Added observation to x: a fact\n");
+    assert_eq!(
+        current.accepted_methods(),
+        ["storage/get_project", "storage/mutate_entity"]
+    );
+    let request = current
+        .requests()
+        .into_iter()
+        .find(|r| r.rpc_method.as_deref() == Some("storage/mutate_entity"))
+        .unwrap();
+    assert_eq!(request.params["name"], "x");
+    assert_eq!(
+        request.params["add_observations"],
+        serde_json::json!(["a fact"])
+    );
 }
