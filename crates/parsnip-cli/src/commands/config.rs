@@ -51,6 +51,8 @@ fn run_get(key: &str) -> anyhow::Result<()> {
     let config = Config::load();
     match config.get(key) {
         Some(value) => outln!("{}", value)?,
+        // A key that the config has, with no value. It is not an unknown key.
+        None if Config::keys().contains(&key) => outln!("(not set)")?,
         None => {
             errln!("Unknown config key: {}", key);
             errln!("Available keys: {}", Config::keys().join(", "));

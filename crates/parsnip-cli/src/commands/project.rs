@@ -26,7 +26,7 @@ pub enum ProjectCommands {
         #[arg(long)]
         description: Option<String>,
     },
-    /// Set default project
+    /// Has no effect in this version: give -p NAME on each command
     Use {
         /// Project name
         name: String,
@@ -104,17 +104,15 @@ pub async fn run(args: &ProjectArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Res
                 )));
             }
 
-            // Save to config file
-            let mut config = crate::config::Config::load();
-            config.default_project = name.clone();
-            config.save()?;
-
-            tracing::info!("Set default project to: {}", name);
-            outln!("Default project set to: {}", name)?;
-            outln!(
-                "Config saved to: {}",
-                crate::config::config_file_path().display()
-            )?;
+            // No command reads `default_project` from the config file: `--project` has a
+            // default value, so the CLI cannot tell "no flag" from `-p default`. The
+            // command printed "Default project set to" and changed nothing for the
+            // commands after it. It now says so, writes nothing and gives exit code 1.
+            return Err(refused(&format!(
+                "'parsnip project use' has no effect in this version: no command reads a \
+                 default project. Give -p {} on each command.",
+                name
+            )));
         }
         ProjectCommands::Delete { name, force } => {
             // Check if project exists
@@ -129,6 +127,7 @@ pub async fn run(args: &ProjectArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Res
             let entity_count = ctx.storage.get_all_entities(&project.id).await?.len();
             let relation_count = ctx.storage.get_all_relations(&project.id).await?.len();
 
+            // Nothing is deleted with no --force, so the exit code is 1.
             if !force {
                 outln!(
                     "Project '{}' has {} entities and {} relations",
@@ -136,8 +135,7 @@ pub async fn run(args: &ProjectArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Res
                     entity_count,
                     relation_count
                 )?;
-                outln!("Use --force to confirm deletion")?;
-                return Ok(());
+                return Err(refused("Use --force to confirm deletion"));
             }
 
             ctx.storage.delete_project(name).await?;

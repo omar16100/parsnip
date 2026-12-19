@@ -3,7 +3,7 @@
 use clap::{Args, Subcommand};
 
 use crate::commands::not_found::{entity_not_found, project_for_entity, project_for_list, refused};
-use crate::out::outln;
+use crate::out::{errln, outln};
 use crate::view::{
     emit, EntityDetailView, EntityListView, EntityRow, MutationView, ObservationRow,
 };
@@ -231,9 +231,13 @@ pub async fn run(args: &EntityArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
                 return Err(entity_not_found(ctx, &cli.project, "Entity", name).await);
             }
 
+            // Nothing is deleted with no --force, so the exit code is 1. With exit code 0
+            // a script continued as if the entity was gone.
             if !force {
-                outln!("Use --force to confirm deletion of entity '{}'", name)?;
-                return Ok(());
+                return Err(refused(&format!(
+                    "Use --force to confirm deletion of entity '{}'",
+                    name
+                )));
             }
 
             ctx.storage.delete_entity(name, &project_id).await?;
@@ -291,7 +295,8 @@ pub async fn run(args: &EntityArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
                         if entity.remove_tag(tag) {
                             changes.push(format!("removed tag: {}", tag));
                         } else {
-                            outln!("Tag '{}' not found on entity", tag)?;
+                            // On stderr: stdout has the result, which can be JSON.
+                            errln!("Tag '{}' not found on entity", tag);
                         }
                     }
 

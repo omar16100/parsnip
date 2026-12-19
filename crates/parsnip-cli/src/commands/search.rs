@@ -4,8 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use clap::Args;
 
-use crate::commands::not_found::project_for_list;
-use crate::out::outln;
+use crate::commands::not_found::{project_for_list, refused};
 use crate::view::{emit, SearchHit, SearchHitRelation, SearchView};
 use crate::{AppContext, Cli};
 use parsnip_core::{ProjectId, Relation, SearchMode, SearchQuery};
@@ -88,14 +87,14 @@ pub async fn run(args: &SearchArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
         &cli.project
     };
 
-    // Build search query
+    // Build search query. A search needs a query text, a tag or a type. With a tag or a
+    // type and no text, the result is the entities that pass the filters.
     let mut query = if let Some(ref q) = args.query {
         SearchQuery::new(q)
-    } else if !args.tag.is_empty() {
+    } else if !args.tag.is_empty() || args.r#type.is_some() {
         SearchQuery::empty()
     } else {
-        outln!("Please provide a search query or tags")?;
-        return Ok(());
+        return Err(refused("Please provide a search query, --tag or --type"));
     };
 
     // Apply filters
@@ -270,6 +269,7 @@ async fn render_results(
     let view = SearchView {
         query: args.query.clone(),
         tags: args.tag.clone(),
+        entity_type: args.r#type.clone(),
         scope: scope.to_string(),
         show_project: args.all_projects,
         results: display_results

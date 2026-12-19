@@ -1744,9 +1744,10 @@ fn c10_entity_delete_force_deletes_one_time() {
     let dir = TempDir::new().unwrap();
     add_local(dir.path(), "default", "x");
 
-    // Without --force the command asks for the flag and deletes nothing.
+    // Without --force the command asks for the flag, deletes nothing and gives exit
+    // code 1.
     let result = finish(local(dir.path()).args(["entity", "delete", "x"]));
-    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
     assert!(result.stdout.contains("Use --force"), "{}", result.stdout);
     stdout_of(local(dir.path()).args(["entity", "get", "x"]));
 

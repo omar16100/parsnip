@@ -589,3 +589,176 @@ fn f6_real_daemon_has_the_capability_search_v2() {
     assert!(result.stdout.contains("relearning"), "{}", result.stdout);
     assert_eq!(result.stderr, "");
 }
+
+// ── F7: output and exit codes ──────────────────────────────────────────────────
+
+/// (a) A note about a tag was on stdout before the JSON, so the output was not JSON.
+#[test]
+fn f7_tag_not_found_note_goes_to_stderr() {
+    let dir = TempDir::new().unwrap();
+    add_note(dir.path(), "x", "a fact");
+
+    let result = finish(local(dir.path()).args([
+        "--format",
+        "json",
+        "entity",
+        "update",
+        "x",
+        "--remove-tag",
+        "absent",
+        "--add-tag",
+        "new",
+    ]));
+    assert_exit(&result, 0);
+    let view: serde_json::Value = serde_json::from_str(&result.stdout)
+        .unwrap_or_else(|e| panic!("stdout is not JSON ({e}): {}", result.stdout));
+    assert_eq!(view["message"], "Updated entity 'x':");
+    assert_eq!(result.stderr, "Tag 'absent' not found on entity\n");
+
+    // The table output has the note on stderr also.
+    let result =
+        finish(local(dir.path()).args(["entity", "update", "x", "--remove-tag", "absent"]));
+    assert_exit(&result, 0);
+    assert_eq!(result.stdout, "No changes specified\n");
+    assert_eq!(result.stderr, "Tag 'absent' not found on entity\n");
+}
+
+/// (b) A delete with no `--force` deletes nothing. Exit code 0 told a script that the
+/// delete was done.
+#[test]
+fn f7_delete_with_no_force_gives_exit_code_1() {
+    let dir = TempDir::new().unwrap();
+    add_note(dir.path(), "x", "a fact");
+
+    let result = finish(local(dir.path()).args(["entity", "delete", "x"]));
+    assert_exit(&result, 1);
+    assert_eq!(
+        result.stdout,
+        "Use --force to confirm deletion of entity 'x'\n"
+    );
+    assert!(!result.stderr.contains("Error:"), "{}", result.stderr);
+    stdout_of(local(dir.path()).args(["entity", "get", "x"]));
+
+    let result = finish(local(dir.path()).args(["project", "delete", "default"]));
+    assert_exit(&result, 1);
+    assert_eq!(
+        result.stdout,
+        "Project 'default' has 1 entities and 0 relations\nUse --force to confirm deletion\n"
+    );
+    assert!(!result.stderr.contains("Error:"), "{}", result.stderr);
+    stdout_of(local(dir.path()).args(["project", "stats", "default"]));
+
+    // With --force the two commands delete and give exit code 0.
+    stdout_of(local(dir.path()).args(["entity", "delete", "x", "--force"]));
+    stdout_of(local(dir.path()).args(["project", "delete", "default", "--force"]));
+}
+
+/// (c) A search with only `--type` printed a request for a query and did no search.
+#[test]
+fn f7_search_by_type_only_gives_the_entities_of_that_type() {
+    let dir = TempDir::new().unwrap();
+    for (name, entity_type) in [("alice", "Person"), ("bob", "person"), ("acme", "company")] {
+        stdout_of(local(dir.path()).args(["entity", "add", name, "--type", entity_type]));
+    }
+
+    for mode in [
+        None,
+        Some("exact"),
+        Some("fuzzy"),
+        Some("fulltext"),
+        Some("hybrid"),
+    ] {
+        let mut args = vec!["--type", "person"];
+        if let Some(mode) = mode {
+            args.extend(["--mode", mode]);
+        }
+        let mut names = search_order(&mut local(dir.path()), &args);
+        names.sort();
+        assert_eq!(names, ["alice", "bob"], "mode {mode:?}");
+    }
+
+    let table = stdout_of(local(dir.path()).args(["search", "--type", "company"]));
+    assert_eq!(
+        table,
+        "Search results for type 'company' in default (1 found):\n  acme (company)\n"
+    );
+
+    // The daemon gives the same output.
+    let daemon = start_daemon(dir.path(), None);
+    let remote_table = stdout_of(remote(&daemon.url).args(["search", "--type", "company"]));
+    assert_eq!(remote_table, table);
+}
+
+#[test]
+fn f7_search_with_no_query_no_tag_and_no_type_gives_exit_code_1() {
+    let dir = TempDir::new().unwrap();
+    add_note(dir.path(), "x", "a fact");
+
+    for args in [
+        vec!["search"],
+        vec!["search", "--all-projects", "--limit", "5"],
+    ] {
+        let result = finish(local(dir.path()).args(&args));
+        assert_exit(&result, 1);
+        assert_eq!(
+            result.stdout, "Please provide a search query, --tag or --type\n",
+            "{args:?}"
+        );
+        assert!(!result.stderr.contains("Error:"), "{}", result.stderr);
+    }
+}
+
+/// (d) `project use` printed "Default project set to" and no command read that value.
+#[test]
+fn f7_project_use_says_that_it_has_no_effect() {
+    let dir = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    stdout_of(local(dir.path()).args(["project", "create", "work"]));
+
+    let result = finish(
+        local(dir.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .args(["project", "use", "work"]),
+    );
+    assert_exit(&result, 1);
+    assert!(result.stdout.contains("has no effect"), "{}", result.stdout);
+    assert!(result.stdout.contains("-p work"), "{}", result.stdout);
+    assert!(
+        !result.stdout.contains("Default project set to"),
+        "{}",
+        result.stdout
+    );
+    assert!(!result.stderr.contains("Error:"), "{}", result.stderr);
+    assert!(
+        !home.path().join("parsnip").exists(),
+        "the command must not write the config file"
+    );
+}
+
+/// (e) A key that is known and not set is not an unknown key.
+#[test]
+fn f7_config_get_of_a_key_that_is_not_set_prints_not_set() {
+    let dir = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let config = |args: &[&str]| {
+        let mut cmd = local(dir.path());
+        cmd.env("XDG_CONFIG_HOME", home.path())
+            .arg("config")
+            .args(args);
+        finish(&mut cmd)
+    };
+
+    for key in ["auth_token_file", "server_url", "data_dir"] {
+        let result = config(&["get", key]);
+        assert_exit(&result, 0);
+        assert_eq!(result.stdout, "(not set)\n", "{key}");
+        assert_eq!(result.stderr, "", "{key}");
+    }
+
+    let result = config(&["get", "no_such_key"]);
+    assert_exit(&result, 1);
+    assert!(result.stderr.contains("Unknown config key: no_such_key"));
+
+    let result = config(&["get", "default_project"]);
+    assert_eq!(result.stdout, "default\n");
+}

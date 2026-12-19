@@ -188,6 +188,9 @@ pub struct SearchView {
     pub query: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// The type filter of the search (`--type`).
+    #[serde(rename = "entityType", skip_serializing_if = "Option::is_none")]
+    pub entity_type: Option<String>,
     pub scope: String,
     /// True for a search in all projects. Then the table shows the project of each result.
     /// A search in one project keeps the table of 0.2.0.

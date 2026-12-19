@@ -369,6 +369,14 @@ impl Render for SearchView {
                 self.scope,
                 self.results.len()
             )?,
+            // A search by type only. A search by tag keeps the heading of 0.2.0.
+            None if self.tags.is_empty() && self.entity_type.is_some() => writeln!(
+                w,
+                "Search results for type '{}' in {} ({} found):",
+                self.entity_type.as_deref().unwrap_or_default(),
+                self.scope,
+                self.results.len()
+            )?,
             None => writeln!(
                 w,
                 "Search results for tags {:?} in {} ({} found):",
@@ -594,6 +602,7 @@ mod tests {
         let by_query = SearchView {
             query: Some("likes".into()),
             tags: vec![],
+            entity_type: None,
             scope: "default".into(),
             show_project: false,
             results: vec![hit()],
@@ -605,6 +614,7 @@ mod tests {
         let by_tag = SearchView {
             query: None,
             tags: vec!["dev".into()],
+            entity_type: None,
             scope: "default".into(),
             show_project: false,
             results: vec![hit()],
@@ -621,6 +631,7 @@ mod tests {
         SearchView {
             query: Some("router".into()),
             tags: vec![],
+            entity_type: None,
             scope: if show_project { "all projects" } else { "work" }.into(),
             show_project,
             results: vec![
