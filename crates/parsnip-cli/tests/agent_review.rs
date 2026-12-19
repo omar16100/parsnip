@@ -243,7 +243,35 @@ fn f2_deep_parentheses_do_not_stop_the_daemon() {
     for mode in ["hybrid", "fulltext", "exact", "fuzzy"] {
         let result = finish(remote(&daemon.url).args(["search", &query, "--mode", mode]));
         assert_exit(&result, 0);
-        assert!(result.stderr.is_empty(), "mode {mode}: {}", result.stderr);
+        // The query has 3,006 characters. The only text on stderr is the note that the
+        // query is cut to the limit.
+        assert_eq!(
+            result.stderr.lines().count(),
+            1,
+            "mode {mode}: {}",
+            result.stderr
+        );
+        assert!(
+            result
+                .stderr
+                .starts_with("The query is longer than the limit"),
+            "mode {mode}: {}",
+            result.stderr
+        );
+    }
+
+    // The request with all 1,500 parentheses goes to the daemon directly, with no cut by
+    // the CLI. The daemon does not stop.
+    for mode in ["hybrid", "fulltext"] {
+        let answer = common::rpc(
+            &daemon.url,
+            "search/query",
+            serde_json::json!({"query": {"text": query, "mode": mode}}),
+        );
+        assert_eq!(
+            answer["result"]["entities"][0]["name"], "lang",
+            "mode {mode}: {answer}"
+        );
     }
     assert_eq!(
         search_order(&mut remote(&daemon.url), &[&query]),
@@ -1637,4 +1665,164 @@ fn g4_project_create_of_a_project_that_exists_is_a_refusal() {
         parse_json(&result)["message"],
         "Project 'pp' already exists"
     );
+}
+
+// ── G5: query limits in each mode ──────────────────────────────────────────────
+
+const QUERY_CUT_NOTE: &str = "The query is longer than the limit";
+
+#[test]
+fn g5_whitespace_at_the_ends_of_the_query_is_removed() {
+    let dir = TempDir::new().unwrap();
+    add_note(dir.path(), "propcashflow_note", "rent table");
+    add_note(dir.path(), "other", "no match");
+
+    for mode in [None, Some("hybrid"), Some("exact"), Some("fuzzy")] {
+        let mut args = vec![" propcash "];
+        if let Some(mode) = mode {
+            args.extend(["--mode", mode]);
+        }
+        assert_eq!(
+            search_order(&mut local(dir.path()), &args),
+            ["propcashflow_note"],
+            "mode {mode:?}"
+        );
+    }
+    let table = stdout_of(local(dir.path()).args(["search", " propcash "]));
+    assert!(
+        table.starts_with("Search results for 'propcash' in default (1 found):"),
+        "{table}"
+    );
+}
+
+/// `search "   "` gave all entities in the default mode. A query of only whitespace is no
+/// query.
+#[test]
+fn g5_query_of_only_whitespace_is_no_query() {
+    let dir = TempDir::new().unwrap();
+    add_note(dir.path(), "x", "a fact");
+    stdout_of(local(dir.path()).args(["entity", "add", "tagged", "--type", "note", "--tag", "t"]));
+
+    for query in ["   ", "", "\t \n"] {
+        for mode in [None, Some("exact"), Some("fuzzy"), Some("fulltext")] {
+            let mut args = vec!["search", query];
+            if let Some(mode) = mode {
+                args.extend(["--mode", mode]);
+            }
+            let result = finish(local(dir.path()).args(&args));
+            assert_exit(&result, 1);
+            assert_eq!(
+                result.stdout, "Please provide a search query, --tag or --type\n",
+                "query {query:?}, mode {mode:?}"
+            );
+        }
+    }
+
+    // With a filter, a query of only whitespace is a search by that filter.
+    assert_eq!(
+        search_order(&mut local(dir.path()), &["  ", "--tag", "t"]),
+        ["tagged"]
+    );
+}
+
+/// The fuzzy mode read all of a long query: 8.5 s for 300 words on 6,300 entities, and
+/// 32 s for a text of 1 MB. Each mode cuts a long query, and the CLI says so.
+#[test]
+fn g5_long_query_is_cut_with_one_note() {
+    let dir = TempDir::new().unwrap();
+    add_note(dir.path(), "first", "alpha notes");
+    add_note(dir.path(), "late", "omega notes");
+
+    let filler: Vec<String> = (0..80).map(|i| format!("q{i}")).collect();
+    let many_words = format!("alpha {} omega", filler.join(" "));
+    let many_chars = format!("alpha {} omega", "q".repeat(2500));
+    let megabyte = format!("alpha {} omega", "filler ".repeat(100_000));
+
+    for text in [&many_words, &many_chars, &megabyte] {
+        for mode in ["hybrid", "fulltext", "fuzzy", "exact"] {
+            let result = finish(local(dir.path()).args(["search", text.as_str(), "--mode", mode]));
+            assert_exit(&result, 0);
+            assert_eq!(
+                result.stderr.matches(QUERY_CUT_NOTE).count(),
+                1,
+                "mode {mode}, {} characters: one note: {}",
+                text.len(),
+                result.stderr
+            );
+            assert!(
+                result.stdout.len() < 5000,
+                "the output must not have the full query: {} bytes",
+                result.stdout.len()
+            );
+            // The index modes find the word before the cut and not the word after it.
+            if mode == "hybrid" || mode == "fulltext" {
+                assert!(
+                    result.stdout.contains("  first (note)"),
+                    "mode {mode}: {}",
+                    result.stdout
+                );
+                assert!(
+                    !result.stdout.contains("  late (note)"),
+                    "mode {mode}: {}",
+                    result.stdout
+                );
+            }
+        }
+    }
+
+    // A query at the limits has no note.
+    let at_the_limit: Vec<String> = (0..64).map(|i| format!("w{i}")).collect();
+    let result = finish(local(dir.path()).args(["search", &at_the_limit.join(" ")]));
+    assert_exit(&result, 0);
+    assert_eq!(result.stderr, "");
+}
+
+/// The daemon cuts a long query of a request that did not come from this CLI.
+#[test]
+fn g5_daemon_cuts_a_long_query_of_the_rpc_and_of_the_mcp_tool() {
+    let dir = TempDir::new().unwrap();
+    add_note(dir.path(), "first", "alpha notes");
+    add_note(dir.path(), "late", "omega notes");
+    let daemon = start_daemon(dir.path(), None);
+    let megabyte = format!("alpha {} omega", "filler ".repeat(100_000));
+
+    for mode in ["hybrid", "fulltext", "fuzzy", "exact"] {
+        let answer = common::rpc(
+            &daemon.url,
+            "search/query",
+            serde_json::json!({"query": {"text": megabyte, "mode": mode}}),
+        );
+        assert!(answer["error"].is_null(), "mode {mode}: {answer}");
+        let names: Vec<&str> = answer["result"]["entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap())
+            .collect();
+        if mode == "hybrid" || mode == "fulltext" {
+            assert_eq!(names, ["first"], "mode {mode}");
+        }
+
+        let text = mcp_tool(
+            &daemon.url,
+            "search_knowledge",
+            serde_json::json!({"query": megabyte, "searchMode": mode}),
+        );
+        let result: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let tool_names: Vec<&str> = result["entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(tool_names, names, "mode {mode}: the tool and the RPC agree");
+    }
+
+    // A query with whitespace at its ends through the RPC.
+    let answer = common::rpc(
+        &daemon.url,
+        "search/query",
+        serde_json::json!({"query": {"text": "  alph  ", "mode": "hybrid"}}),
+    );
+    assert_eq!(answer["result"]["entities"][0]["name"], "first", "{answer}");
 }

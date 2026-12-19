@@ -35,17 +35,10 @@ impl FuzzySearchEngine {
         parts.join(" ")
     }
 
-    fn score_entity(entity: &Entity, pattern: &str, matcher: &mut Matcher) -> Option<u32> {
-        let pat = Pattern::new(
-            pattern,
-            CaseMatching::Ignore,
-            Normalization::Smart,
-            AtomKind::Fuzzy,
-        );
-
+    fn score_entity(entity: &Entity, pattern: &Pattern, matcher: &mut Matcher) -> Option<u32> {
         let searchable = Self::create_searchable(entity);
         let mut buf = Vec::new();
-        pat.score(
+        pattern.score(
             nucleo_matcher::Utf32Str::new(&searchable, &mut buf),
             matcher,
         )
@@ -91,13 +84,21 @@ impl FuzzySearchEngine {
         };
 
         let mut matcher = Matcher::new(Config::DEFAULT);
+        // One pattern for the search. Before, the engine made the pattern from the query
+        // text for each entity.
+        let pattern = Pattern::new(
+            search_text,
+            CaseMatching::Ignore,
+            Normalization::Smart,
+            AtomKind::Fuzzy,
+        );
 
         // Score and filter entities
         let mut scored: Vec<(Entity, u32)> = entities
             .iter()
             .filter(|e| Self::matches_filters(e, query))
             .filter_map(|e| {
-                Self::score_entity(e, search_text, &mut matcher).map(|score| (e.clone(), score))
+                Self::score_entity(e, &pattern, &mut matcher).map(|score| (e.clone(), score))
             })
             .collect();
 

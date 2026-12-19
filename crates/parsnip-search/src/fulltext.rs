@@ -29,11 +29,7 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
-/// The largest part of a query text that the index reads, in characters. The rest is cut.
-pub const MAX_QUERY_CHARS: usize = 2_000;
-
-/// The largest number of different words of a query text. The rest is cut.
-pub const MAX_QUERY_TERMS: usize = 64;
+pub use crate::query_text::{MAX_QUERY_CHARS, MAX_QUERY_TERMS};
 
 /// The result of one full-text query.
 #[derive(Debug)]

@@ -15,6 +15,7 @@ use parsnip_core::{Entity, SearchMode, SearchQuery};
 
 use crate::error::SearchResult;
 use crate::exact::ExactSearchEngine;
+use crate::query_text::limit_query_text;
 
 /// Run a search on `entities` with the engine that `query.mode` selects.
 ///
@@ -102,7 +103,35 @@ pub fn peak_parallel_index_searches() -> usize {
 }
 
 /// The search of [`run_search`], with no async part. See there for the modes.
+///
+/// The query text gets the limits of [`limit_query_text`] first, for each mode: whitespace
+/// at its two ends is removed, a text of only whitespace is no text, and a long text is
+/// cut. Thus the CLI, the `search/query` RPC and the MCP tool have the same limits.
 pub fn run_search_blocking(query: &SearchQuery, entities: &[Entity]) -> SearchResult<Vec<Entity>> {
+    let limited;
+    let query = match query.text.as_deref() {
+        Some(text) => {
+            let text_limit = limit_query_text(text);
+            if text_limit.was_cut() {
+                tracing::debug!(
+                    cut_chars = text_limit.cut_chars,
+                    cut_words = text_limit.cut_words,
+                    "the query text is longer than the limits; the rest is cut"
+                );
+            }
+            if text_limit.text.as_deref() == Some(text) {
+                query
+            } else {
+                limited = SearchQuery {
+                    text: text_limit.text,
+                    ..query.clone()
+                };
+                &limited
+            }
+        }
+        None => query,
+    };
+
     tracing::debug!(
         mode = ?query.mode,
         entities = entities.len(),
@@ -142,6 +171,7 @@ fn run_full_text(query: &SearchQuery, entities: &[Entity]) -> SearchResult<Vec<E
 
     use parsnip_core::ProjectId;
 
+    use crate::exact::ExactMatcher;
     use crate::filter::matches_type_and_tags;
     use crate::fulltext::FullTextSearchEngine;
 
@@ -208,11 +238,12 @@ fn run_full_text(query: &SearchQuery, entities: &[Entity]) -> SearchResult<Vec<E
         .iter()
         .map(|e| (e.project_id.clone(), e.name.clone()))
         .collect();
+    let exact_matcher = ExactMatcher::new(query);
     for entity in filtered.iter() {
         if results.len() >= limit {
             break;
         }
-        if ExactSearchEngine::matches(entity, query)
+        if exact_matcher.matches(entity)
             && seen.insert((entity.project_id.clone(), entity.name.clone()))
         {
             results.push(entity.clone());
@@ -583,6 +614,86 @@ mod tests {
             let results = run_search(&by_type, &entities).await.unwrap();
             assert_eq!(results.len(), 7, "mode {mode:?}, no text");
         }
+    }
+
+    /// `search " propcash "` gave no result in `hybrid`: the index found the word of no
+    /// entity, and the exact part looked for the text with its spaces.
+    #[tokio::test]
+    async fn whitespace_at_the_ends_of_the_text_is_not_a_part_of_the_query() {
+        let p = ProjectId::new();
+        let entities = vec![
+            entity(&p, "propcashflow_note", "note", &["rent table"]),
+            entity(&p, "other", "note", &["no match"]),
+        ];
+        for mode in [SearchMode::Exact, SearchMode::Fuzzy, SearchMode::Hybrid] {
+            let query = SearchQuery::new("  propcash \n").with_mode(mode);
+            let results = run_search(&query, &entities).await.unwrap();
+            assert_eq!(names(&results), ["propcashflow_note"], "mode {mode:?}");
+        }
+    }
+
+    /// A text of only whitespace is a search with no text in each mode.
+    #[tokio::test]
+    async fn text_of_only_whitespace_is_no_text_in_each_mode() {
+        for mode in ALL_MODES {
+            let with_tag = SearchQuery::new(" \t ")
+                .with_mode(mode)
+                .with_tag("customer");
+            let results = run_search(&with_tag, &corpus()).await.unwrap();
+            assert_eq!(names(&results), ["acme"], "mode {mode:?}");
+        }
+    }
+
+    /// Each mode reads the same part of a long query. The fuzzy mode read all of it:
+    /// 8.5 s for 300 words on 6,300 entities, and 32 s for a text of 1 MB.
+    #[tokio::test]
+    async fn long_query_is_cut_in_each_mode() {
+        let p = ProjectId::new();
+        let entities = vec![
+            entity(&p, "first", "note", &["alpha notes"]),
+            entity(&p, "late", "note", &["omega notes"]),
+        ];
+
+        // The word "omega" is after the word limit, and after the character limit.
+        let filler: Vec<String> = (0..crate::MAX_QUERY_TERMS)
+            .map(|i| format!("q{i}"))
+            .collect();
+        let many_words = format!("alpha {} omega", filler.join(" "));
+        let many_chars = format!("alpha {} omega", "q".repeat(crate::MAX_QUERY_CHARS));
+        let megabyte = format!("alpha {} omega", "filler ".repeat(160_000));
+
+        for mode in [SearchMode::FullText, SearchMode::Hybrid] {
+            for text in [&many_words, &many_chars, &megabyte] {
+                let query = SearchQuery::new(text.as_str()).with_mode(mode);
+                let results = run_search(&query, &entities).await.unwrap();
+                assert_eq!(
+                    names(&results),
+                    ["first"],
+                    "mode {mode:?}, {} characters",
+                    text.len()
+                );
+            }
+        }
+
+        // The exact and the fuzzy mode look for the text that stays after the cut. A
+        // query of one word that is longer than the limit finds the entity that has the
+        // first part of it.
+        let long_word = "z".repeat(crate::MAX_QUERY_CHARS + 300);
+        let has_prefix = vec![entity(
+            &p,
+            "prefix",
+            "note",
+            &["z".repeat(crate::MAX_QUERY_CHARS).as_str()],
+        )];
+        for mode in [SearchMode::Exact, SearchMode::Fuzzy, SearchMode::Hybrid] {
+            let query = SearchQuery::new(long_word.as_str()).with_mode(mode);
+            let results = run_search(&query, &has_prefix).await.unwrap();
+            assert_eq!(names(&results), ["prefix"], "mode {mode:?}");
+        }
+
+        // A text of 1 MB in the fuzzy mode ends (it is cut to 64 words).
+        let query = SearchQuery::new(megabyte.as_str()).with_mode(SearchMode::Fuzzy);
+        run_search(&query, &entities).await.unwrap();
     }
 
     /// 30 parallel searches of the daemon started 30 index builds: 30 writer threads and

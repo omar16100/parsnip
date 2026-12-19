@@ -87,9 +87,31 @@ pub async fn run(args: &SearchArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
         &cli.project
     };
 
+    // The limits of the query text, the same as the search function applies: whitespace
+    // at the two ends is removed, a text of only whitespace is no query, and a long text
+    // is cut. They apply here also, so that the request to a daemon has the text after
+    // the limits and so that the user gets a note about a cut.
+    let query_text: Option<String> = args.query.as_deref().and_then(|text| {
+        let limited = parsnip_search::limit_query_text(text);
+        if limited.was_cut() {
+            tracing::info!(
+                cut_chars = limited.cut_chars,
+                cut_words = limited.cut_words,
+                "the query is longer than the limit"
+            );
+            crate::out::errln!(
+                "The query is longer than the limit ({} characters, {} words). This search \
+                 uses only the first part of it.",
+                parsnip_search::MAX_QUERY_CHARS,
+                parsnip_search::MAX_QUERY_TERMS
+            );
+        }
+        limited.text
+    });
+
     // Build search query. A search needs a query text, a tag or a type. With a tag or a
     // type and no text, the result is the entities that pass the filters.
-    let mut query = if let Some(ref q) = args.query {
+    let mut query = if let Some(ref q) = query_text {
         SearchQuery::new(q)
     } else if !args.tag.is_empty() || args.r#type.is_some() {
         SearchQuery::empty()
@@ -134,7 +156,7 @@ pub async fn run(args: &SearchArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
                 Some(project_id)
             }
             // A project that does not exist has no results.
-            None => return render_results(&[], args, cli, ctx, scope).await,
+            None => return render_results(&[], args, cli, ctx, scope, query_text.as_deref()).await,
         }
     };
 
@@ -144,7 +166,7 @@ pub async fn run(args: &SearchArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
     #[cfg(feature = "remote")]
     if let Some(remote) = &ctx.remote {
         let results = remote.search(&query, Some(args.limit)).await?;
-        return render_results(&results, args, cli, ctx, scope).await;
+        return render_results(&results, args, cli, ctx, scope, query_text.as_deref()).await;
     }
 
     // Get entities to search
@@ -157,7 +179,7 @@ pub async fn run(args: &SearchArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
     // function, so a local search and a remote search give the same results.
     let results = parsnip_search::run_search(&query, &entities).await?;
 
-    render_results(&results, args, cli, ctx, scope).await
+    render_results(&results, args, cli, ctx, scope, query_text.as_deref()).await
 }
 
 /// The page size for `--limit`. The library has a maximum page size; a larger limit is
@@ -212,6 +234,8 @@ async fn render_results(
     cli: &Cli,
     ctx: &AppContext,
     scope: &str,
+    // The query text after the limits. The heading shows this text.
+    query_text: Option<&str>,
 ) -> anyhow::Result<()> {
     let display_results: Vec<_> = results.iter().take(args.limit).cloned().collect();
 
@@ -286,7 +310,7 @@ async fn render_results(
     };
 
     let view = SearchView {
-        query: args.query.clone(),
+        query: query_text.map(str::to_string),
         tags: args.tag.clone(),
         entity_type: args.r#type.clone(),
         scope: scope.to_string(),
