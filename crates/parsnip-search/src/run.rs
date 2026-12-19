@@ -15,10 +15,12 @@ use crate::traits::SearchEngine;
 ///
 /// - `exact`: the text is a part of the name, the type, an observation or a tag.
 /// - `fuzzy`: the nucleo matcher. Without the `fuzzy` feature, `exact` does the search.
-/// - `fulltext`: the tantivy index, in rank order. The query text is plain words; it is
-///   not a query language. `exact` does the search when the text has no word.
-/// - `hybrid`: as `fulltext`, and `exact` also does the search when the index gives no
-///   hit. Thus a part of a word still gives a result.
+/// - `fulltext`: the hits of the tantivy index, in rank order. The query text is plain
+///   words; it is not a query language. `exact` does the search when the text has no
+///   word.
+/// - `hybrid`: the hits of the index first, in rank order, then each `exact` match that is
+///   not in that list. Thus `hybrid` has all that `exact` finds (a part of a word, for
+///   example), and the best matches are first.
 /// - `vector`: no caller supplies embeddings, so `exact` does the search.
 ///
 /// Without the `fulltext` feature, `exact` does the search for `fulltext` and `hybrid`.
@@ -60,6 +62,9 @@ async fn run_fuzzy(query: &SearchQuery, entities: &[Entity]) -> SearchResult<Vec
 #[cfg(feature = "fulltext")]
 async fn run_full_text(query: &SearchQuery, entities: &[Entity]) -> SearchResult<Vec<Entity>> {
     use std::borrow::Cow;
+    use std::collections::HashSet;
+
+    use parsnip_core::ProjectId;
 
     use crate::filter::matches_type_and_tags;
     use crate::fulltext::FullTextSearchEngine;
@@ -104,21 +109,39 @@ async fn run_full_text(query: &SearchQuery, entities: &[Entity]) -> SearchResult
     };
 
     // Text with no word (for example `(((`) has no term for the index.
-    let no_terms = outcome.terms == 0;
-    let fall_back = match query.mode {
-        SearchMode::Hybrid => no_terms || outcome.hits.is_empty(),
-        _ => no_terms,
-    };
-    if fall_back {
-        tracing::debug!(
-            terms = outcome.terms,
-            hits = outcome.hits.len(),
-            "The exact engine does the search in place of the full-text index"
-        );
+    if outcome.terms == 0 {
+        tracing::debug!("The query text has no word. The exact engine does the search.");
         return exact.search(query, &filtered).await;
     }
+    if query.mode != SearchMode::Hybrid {
+        return Ok(outcome.hits);
+    }
 
-    Ok(outcome.hits)
+    // hybrid: the ranked hits, then the exact matches that are not in the list. The key
+    // is the project together with the name, because one name can be in two projects.
+    let limit = query.pagination.limit();
+    let mut results = outcome.hits;
+    let ranked = results.len();
+    let mut seen: HashSet<(ProjectId, String)> = results
+        .iter()
+        .map(|e| (e.project_id.clone(), e.name.clone()))
+        .collect();
+    for entity in filtered.iter() {
+        if results.len() >= limit {
+            break;
+        }
+        if ExactSearchEngine::matches(entity, query)
+            && seen.insert((entity.project_id.clone(), entity.name.clone()))
+        {
+            results.push(entity.clone());
+        }
+    }
+    tracing::debug!(
+        ranked,
+        exact_only = results.len() - ranked,
+        "hybrid: index hits and the exact matches after them"
+    );
+    Ok(results)
 }
 
 #[cfg(not(feature = "fulltext"))]
@@ -368,6 +391,85 @@ mod tests {
         let fulltext = SearchQuery::new("propcash").with_mode(SearchMode::FullText);
         let results = run_search(&fulltext, &entities).await.unwrap();
         assert!(results.is_empty(), "{:?}", names(&results));
+    }
+
+    /// `hybrid` gave only the index hits when there was one or more of them. The entities
+    /// that have the text as a part of a word were lost.
+    #[tokio::test]
+    async fn hybrid_has_the_ranked_hits_first_and_then_each_exact_match() {
+        let p = ProjectId::new();
+        let entities = vec![
+            entity(&p, "learnmalay_note", "note", &["a language app"]),
+            entity(&p, "other", "note", &["no match"]),
+            entity(&p, "relearning", "note", &["notes about memory"]),
+            entity(&p, "study", "note", &["we learn rust"]),
+            entity(&p, "study_more", "note", &["learn learn learn"]),
+        ];
+
+        let exact = SearchQuery::new("learn").with_mode(SearchMode::Exact);
+        let exact_names: Vec<String> = run_search(&exact, &entities)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(
+            exact_names,
+            ["learnmalay_note", "relearning", "study", "study_more"]
+        );
+
+        // The index knows only the full word. Its two hits are first, in rank order. The
+        // exact matches that are not in that list come after them, in the input order.
+        let hybrid = SearchQuery::new("learn").with_mode(SearchMode::Hybrid);
+        let results = run_search(&hybrid, &entities).await.unwrap();
+        assert_eq!(
+            names(&results),
+            ["study_more", "study", "learnmalay_note", "relearning"]
+        );
+        for name in &exact_names {
+            assert!(
+                results.iter().any(|e| &e.name == name),
+                "hybrid lost the exact match {name}"
+            );
+        }
+
+        // `fulltext` gives the ranked hits only.
+        let fulltext = SearchQuery::new("learn").with_mode(SearchMode::FullText);
+        let results = run_search(&fulltext, &entities).await.unwrap();
+        assert_eq!(names(&results), ["study_more", "study"]);
+    }
+
+    #[tokio::test]
+    async fn hybrid_does_not_repeat_an_entity_and_keeps_one_name_in_two_projects() {
+        let first = ProjectId::new();
+        let second = ProjectId::new();
+        let entities = vec![
+            entity(&first, "shared", "note", &["we learn rust"]),
+            entity(&second, "shared", "note", &["relearning notes"]),
+        ];
+        let query = SearchQuery::new("learn").with_mode(SearchMode::Hybrid);
+        let results = run_search(&query, &entities).await.unwrap();
+        assert_eq!(results.len(), 2, "{:?}", names(&results));
+        assert_eq!(results[0].project_id, first, "the index hit is first");
+        assert_eq!(results[1].project_id, second, "the exact match is second");
+    }
+
+    #[tokio::test]
+    async fn hybrid_result_is_cut_to_the_page_size() {
+        let p = ProjectId::new();
+        let mut entities: Vec<Entity> = (0..5)
+            .map(|i| entity(&p, &format!("full{i}"), "note", &["we learn rust"]))
+            .collect();
+        entities.extend((0..5).map(|i| entity(&p, &format!("relearn{i}"), "note", &["memory"])));
+
+        let query = SearchQuery::new("learn")
+            .with_mode(SearchMode::Hybrid)
+            .with_pagination(0, 7);
+        let results = run_search(&query, &entities).await.unwrap();
+        assert_eq!(
+            names(&results),
+            ["full0", "full1", "full2", "full3", "full4", "relearn0", "relearn1"]
+        );
     }
 
     #[tokio::test]

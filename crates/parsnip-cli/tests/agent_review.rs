@@ -255,3 +255,47 @@ fn f2_deep_parentheses_do_not_stop_the_daemon() {
     let listed = stdout_of(remote(&daemon.url).args(["entity", "list"]));
     assert!(listed.contains("5 found"), "{listed}");
 }
+
+// ── F3: hybrid does not lose what exact finds ──────────────────────────────────
+
+#[test]
+fn f3_hybrid_has_each_exact_result() {
+    let dir = TempDir::new().unwrap();
+    add_note(dir.path(), "learnmalay_note", "a language app");
+    add_note(dir.path(), "relearning", "notes about memory");
+    add_note(dir.path(), "study", "we learn rust");
+    add_note(dir.path(), "study_more", "learn learn learn");
+    add_note(dir.path(), "other", "no match");
+    stdout_of(local(dir.path()).args([
+        "-p", "work", "entity", "add", "learner", "--type", "note", "-o", "a person",
+    ]));
+
+    let exact = search_order(&mut local(dir.path()), &["learn", "--mode", "exact"]);
+    assert_eq!(
+        exact,
+        ["learnmalay_note", "relearning", "study", "study_more"]
+    );
+
+    // The default mode: the ranked hits of the index, then the other exact matches.
+    let expected = ["study_more", "study", "learnmalay_note", "relearning"];
+    assert_eq!(search_order(&mut local(dir.path()), &["learn"]), expected);
+    assert_eq!(
+        search_order(&mut local(dir.path()), &["learn", "--mode", "hybrid"]),
+        expected
+    );
+
+    // `fulltext` gives only the ranked hits.
+    assert_eq!(
+        search_order(&mut local(dir.path()), &["learn", "--mode", "fulltext"]),
+        ["study_more", "study"]
+    );
+
+    // In all projects, the part-word match of the other project is also there.
+    let all = search_order(&mut local(dir.path()), &["learn", "--all-projects"]);
+    assert_eq!(all.len(), 5, "{all:?}");
+    assert!(all.contains(&"learner".to_string()), "{all:?}");
+
+    // The daemon gives the same list.
+    let daemon = start_daemon(dir.path(), None);
+    assert_eq!(search_order(&mut remote(&daemon.url), &["learn"]), expected);
+}

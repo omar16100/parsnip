@@ -24,6 +24,14 @@ impl ExactSearchEngine {
         parts.join(" ")
     }
 
+    /// True when the entity passes the filters of the query and has the query text.
+    ///
+    /// This is the test of one entity, with no page limit. `hybrid` uses it to add the
+    /// exact matches to the hits of the index.
+    pub fn matches(entity: &Entity, query: &SearchQuery) -> bool {
+        Self::matches_query(entity, query)
+    }
+
     fn matches_query(entity: &Entity, query: &SearchQuery) -> bool {
         // The type and tag filters are the same for all engines.
         if !matches_type_and_tags(entity, query) {

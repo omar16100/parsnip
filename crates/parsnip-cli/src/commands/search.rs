@@ -21,7 +21,7 @@ pub enum ModeArg {
     Fuzzy,
     // The words of the text, in rank order (BM25).
     Fulltext,
-    // Full-text first, then exact when full-text finds nothing.
+    // The full-text hits in rank order, then the exact matches that are not in the list.
     Hybrid,
 }
 
@@ -64,7 +64,7 @@ pub struct SearchArgs {
     #[arg(long)]
     pub tag: Vec<String>,
 
-    /// Search mode. hybrid: full-text rank order, then exact when full-text finds nothing
+    /// Search mode. hybrid: the full-text hits in rank order, then the other exact matches
     // The default of the CLI is hybrid. `SearchMode::default()` in parsnip-core stays
     // exact, because MCP clients that send no mode must get the results that they got.
     #[arg(long, value_enum, default_value_t = ModeArg::Hybrid)]
