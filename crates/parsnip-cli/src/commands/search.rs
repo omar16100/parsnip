@@ -7,7 +7,32 @@ use clap::Args;
 use crate::view::{emit, SearchHit, SearchHitRelation, SearchView};
 use crate::{AppContext, Cli};
 use parsnip_core::{ProjectId, Relation, SearchMode, SearchQuery};
-use parsnip_search::{ExactSearchEngine, FuzzySearchEngine, SearchEngine};
+
+/// The values of `--mode`. clap refuses a value that is not in this list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ModeArg {
+    // No doc comments on the values: with them clap prints the long help layout for all
+    // options of `search --help`.
+    // The text is a part of a name, a type, an observation or a tag.
+    Exact,
+    // Tolerant of typing errors.
+    Fuzzy,
+    // The words of the text, in rank order (BM25).
+    Fulltext,
+    // Full-text first, then exact when full-text finds nothing.
+    Hybrid,
+}
+
+impl From<ModeArg> for SearchMode {
+    fn from(mode: ModeArg) -> Self {
+        match mode {
+            ModeArg::Exact => SearchMode::Exact,
+            ModeArg::Fuzzy => SearchMode::Fuzzy,
+            ModeArg::Fulltext => SearchMode::FullText,
+            ModeArg::Hybrid => SearchMode::Hybrid,
+        }
+    }
+}
 
 #[derive(Args)]
 pub struct SearchArgs {
@@ -21,7 +46,7 @@ pub struct SearchArgs {
     #[arg(long)]
     pub all_projects: bool,
 
-    /// Enable fuzzy search
+    /// Enable fuzzy search (the same as --mode fuzzy)
     #[arg(long)]
     pub fuzzy: bool,
 
@@ -37,9 +62,11 @@ pub struct SearchArgs {
     #[arg(long)]
     pub tag: Vec<String>,
 
-    /// Search mode: exact, fuzzy, fulltext, hybrid
-    #[arg(long, default_value = "exact")]
-    pub mode: String,
+    /// Search mode. hybrid: full-text rank order, then exact when full-text finds nothing
+    // The default of the CLI is hybrid. `SearchMode::default()` in parsnip-core stays
+    // exact, because MCP clients that send no mode must get the results that they got.
+    #[arg(long, value_enum, default_value_t = ModeArg::Hybrid)]
+    pub mode: ModeArg,
 
     /// Limit results
     #[arg(short, long, default_value = "100")]
@@ -81,13 +108,7 @@ pub async fn run(args: &SearchArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
     }
 
     // Set search mode
-    let mode = match args.mode.as_str() {
-        "fuzzy" => SearchMode::Fuzzy,
-        "fulltext" => SearchMode::FullText,
-        "hybrid" => SearchMode::Hybrid,
-        _ => SearchMode::Exact,
-    };
-    query = query.with_mode(mode);
+    query = query.with_mode(args.mode.into());
 
     if args.fuzzy {
         query = query
@@ -120,43 +141,9 @@ pub async fn run(args: &SearchArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
         ctx.storage.get_all_entities(&project_id).await?
     };
 
-    // Perform search based on mode
-    let results = match query.mode {
-        SearchMode::Fuzzy => {
-            let search_engine = FuzzySearchEngine::new();
-            search_engine.search(&query, &entities).await?
-        }
-        #[cfg(feature = "fulltext")]
-        SearchMode::FullText | SearchMode::Hybrid => {
-            // Built per query against the entities just fetched, rather than reusing an
-            // on-disk index. The on-disk copy took tantivy's writer lock on every CLI
-            // invocation, including ones that never search, and it cannot exist at all in
-            // remote mode where the daemon owns the data.
-            //
-            // Results are unchanged: the on-disk index rebuilt itself whenever the reader
-            // saw no documents, and hits are filtered against `entities` either way.
-            // Cost is a full reindex per query, O(corpus). Fine at this scale, and the
-            // MCP server has always worked this way.
-            use parsnip_search::SearchEngine;
-            match parsnip_search::FullTextSearchEngine::in_memory() {
-                Ok(engine) => engine.search(&query, &entities).await?,
-                Err(e) => {
-                    tracing::warn!("Full-text search unavailable ({e}), falling back to exact");
-                    ExactSearchEngine::new().search(&query, &entities).await?
-                }
-            }
-        }
-        #[cfg(not(feature = "fulltext"))]
-        SearchMode::FullText | SearchMode::Hybrid => {
-            tracing::warn!("Full-text search not enabled, falling back to exact search");
-            let search_engine = ExactSearchEngine::new();
-            search_engine.search(&query, &entities).await?
-        }
-        _ => {
-            let search_engine = ExactSearchEngine::new();
-            search_engine.search(&query, &entities).await?
-        }
-    };
+    // One function has the mode switch. The daemon and the MCP server call the same
+    // function, so a local search and a remote search give the same results.
+    let results = parsnip_search::run_search(&query, &entities).await?;
 
     render_results(&results, args, cli, ctx, scope).await
 }

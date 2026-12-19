@@ -451,3 +451,236 @@ fn c3_remote_entity_add_refuses_a_name_that_exists() {
     assert!(got.contains("second fact"), "{got}");
     assert!(!got.contains("first fact"), "{got}");
 }
+
+// ── C4: search modes, filters and query text ───────────────────────────────────
+
+/// Three entities with types and tags for the search tests.
+fn search_fixture() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    for args in [
+        vec![
+            "entity",
+            "add",
+            "alice",
+            "--type",
+            "Person",
+            "-o",
+            "engineer who likes the rust language",
+            "--tag",
+            "Dev",
+        ],
+        vec![
+            "entity",
+            "add",
+            "bob",
+            "--type",
+            "person",
+            "-o",
+            "engineer who likes the go language",
+            "--tag",
+            "ops",
+        ],
+        vec![
+            "entity",
+            "add",
+            "acme",
+            "--type",
+            "company",
+            "-o",
+            "sells language courses",
+            "--tag",
+            "dev",
+        ],
+        vec![
+            "entity",
+            "add",
+            "propcashflow_note",
+            "--type",
+            "note",
+            "-o",
+            "rent table",
+        ],
+    ] {
+        stdout_of(local(dir.path()).args(&args));
+    }
+    dir
+}
+
+/// The names of the search results, from the JSON output, in sorted order.
+fn search_names(dir: &Path, args: &[&str]) -> Vec<String> {
+    let mut full = vec!["--format", "json", "search"];
+    full.extend_from_slice(args);
+    let view = json_of(local(dir).args(&full));
+    let mut names: Vec<String> = view["results"]
+        .as_array()
+        .expect("results array")
+        .iter()
+        .map(|hit| hit["name"].as_str().unwrap().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn c4_unknown_mode_is_a_usage_error() {
+    let dir = search_fixture();
+    let result = finish(local(dir.path()).args(["search", "rust", "--mode", "nonsense"]));
+    assert_eq!(result.code, Some(2), "{}", result.stdout);
+    assert!(
+        result.stderr.contains("invalid value 'nonsense'"),
+        "{}",
+        result.stderr
+    );
+    for mode in ["exact", "fuzzy", "fulltext", "hybrid"] {
+        assert!(result.stderr.contains(mode), "{}", result.stderr);
+    }
+}
+
+#[test]
+fn c4_each_mode_name_is_accepted() {
+    let dir = search_fixture();
+    for mode in ["exact", "fuzzy", "fulltext", "hybrid"] {
+        let names = search_names(dir.path(), &["rust", "--mode", mode]);
+        assert!(
+            names.contains(&"alice".to_string()),
+            "mode {mode}: {names:?}"
+        );
+    }
+    let names = search_names(dir.path(), &["rust", "--fuzzy"]);
+    assert!(names.contains(&"alice".to_string()), "--fuzzy: {names:?}");
+}
+
+#[test]
+fn c4_default_mode_is_hybrid() {
+    let dir = search_fixture();
+    // The two words are not adjacent in an observation. The exact engine does not find
+    // the text. The index finds each entity that has one of the words.
+    assert_eq!(
+        search_names(dir.path(), &["rust engineer"]),
+        ["alice", "bob"]
+    );
+    assert_eq!(
+        search_names(dir.path(), &["rust engineer", "--mode", "hybrid"]),
+        ["alice", "bob"]
+    );
+    assert!(search_names(dir.path(), &["rust engineer", "--mode", "exact"]).is_empty());
+
+    // The best match is first: alice has the two words, bob has one.
+    let table = stdout_of(local(dir.path()).args(["search", "rust engineer"]));
+    assert_eq!(
+        table,
+        "Search results for 'rust engineer' in default (2 found):\n  \
+         alice (Person) [Dev]\n  bob (person) [ops]\n"
+    );
+}
+
+#[test]
+fn c4_default_mode_finds_a_part_of_a_word() {
+    let dir = search_fixture();
+    assert_eq!(
+        search_names(dir.path(), &["propcash"]),
+        ["propcashflow_note"]
+    );
+    // The full-text mode has no fallback for a valid query.
+    assert!(search_names(dir.path(), &["propcash", "--mode", "fulltext"]).is_empty());
+}
+
+#[test]
+fn c4_type_and_tag_filters_apply_in_hybrid_and_fulltext() {
+    let dir = search_fixture();
+    for mode in ["hybrid", "fulltext", "exact", "fuzzy"] {
+        assert_eq!(
+            search_names(dir.path(), &["language", "--mode", mode]),
+            ["acme", "alice", "bob"],
+            "mode {mode}, no filter"
+        );
+        assert_eq!(
+            search_names(
+                dir.path(),
+                &["language", "--mode", mode, "--type", "PERSON"]
+            ),
+            ["alice", "bob"],
+            "mode {mode}, type filter"
+        );
+        assert_eq!(
+            search_names(dir.path(), &["language", "--mode", mode, "--tag", "dev"]),
+            ["acme", "alice"],
+            "mode {mode}, tag filter"
+        );
+        assert_eq!(
+            search_names(
+                dir.path(),
+                &["language", "--mode", mode, "--type", "person", "--tag", "DEV"]
+            ),
+            ["alice"],
+            "mode {mode}, type and tag filter"
+        );
+    }
+}
+
+#[test]
+fn c4_tag_only_search_works_in_the_default_mode() {
+    let dir = search_fixture();
+    assert_eq!(
+        search_names(dir.path(), &["--tag", "dev"]),
+        ["acme", "alice"]
+    );
+    assert_eq!(
+        search_names(dir.path(), &["--tag", "dev", "--mode", "fulltext"]),
+        ["acme", "alice"]
+    );
+
+    let table = stdout_of(local(dir.path()).args(["search", "--tag", "ops"]));
+    assert_eq!(
+        table,
+        "Search results for tags [\"ops\"] in default (1 found):\n  bob (person) [ops]\n"
+    );
+}
+
+#[test]
+fn c4_special_characters_in_the_query_do_not_give_an_error() {
+    let dir = search_fixture();
+    for query in ["foo:bar", "a (b", "x\"y", "c++ [x]", "kernel AND"] {
+        for mode in ["hybrid", "fulltext"] {
+            let result = finish(local(dir.path()).args(["search", query, "--mode", mode]));
+            assert_eq!(
+                result.code,
+                Some(0),
+                "query {query:?}, mode {mode}: {}",
+                result.stderr
+            );
+            assert!(
+                result.stderr.is_empty(),
+                "query {query:?}: {}",
+                result.stderr
+            );
+        }
+        let result = finish(local(dir.path()).args(["search", query]));
+        assert_eq!(result.code, Some(0), "query {query:?}: {}", result.stderr);
+    }
+}
+
+#[test]
+fn c4_remote_search_gives_the_same_output_as_local_search() {
+    let dir = search_fixture();
+    let cases: [&[&str]; 6] = [
+        &["language"],
+        &["rust engineer"],
+        &["propcash"],
+        &["language", "--type", "person", "--tag", "dev"],
+        &["--tag", "dev"],
+        &["foo:bar"],
+    ];
+
+    // The local results come first: the daemon locks the database.
+    let local_outputs: Vec<String> = cases
+        .iter()
+        .map(|args| stdout_of(local(dir.path()).arg("search").args(*args)))
+        .collect();
+
+    let daemon = start_daemon(dir.path(), None);
+    for (args, expected) in cases.iter().zip(&local_outputs) {
+        let remote_output = stdout_of(remote(&daemon.url).arg("search").args(*args));
+        assert_eq!(&remote_output, expected, "search {args:?}");
+    }
+}

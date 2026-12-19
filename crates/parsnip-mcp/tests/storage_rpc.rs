@@ -364,3 +364,153 @@ async fn search_respects_a_multi_project_scope() {
     names.sort();
     assert_eq!(names, vec!["alpha_widget", "beta_widget"]);
 }
+
+/// The `search/query` RPC and the `search_knowledge` tool call one search function, so
+/// they give the same entities in the same order for each mode.
+#[tokio::test]
+async fn search_rpc_and_search_tool_give_the_same_entities() {
+    let (base, backend) = spawn_daemon(None).await;
+    let remote = RemoteStorage::connect(&base, None).await.unwrap();
+
+    let project = backend.get_or_create_project("default").await.unwrap();
+    for (name, observation, tag) in [
+        ("alice", "engineer who likes the rust language", "Dev"),
+        ("bob", "engineer who likes the go language", "ops"),
+        ("acme", "sells language courses", "dev"),
+        ("propcashflow_note", "rent table", "money"),
+    ] {
+        let mut entity = Entity::new(project.id.clone(), name, "note");
+        entity.add_observation(observation);
+        entity.add_tag(tag);
+        backend.save_entity(&entity).await.unwrap();
+    }
+    let all = backend.get_all_entities(&project.id).await.unwrap();
+
+    let cases: [(&str, Option<&str>, Option<&str>); 8] = [
+        ("hybrid", Some("language"), None),
+        ("hybrid", Some("language"), Some("DEV")),
+        ("hybrid", Some("propcash"), None),
+        ("hybrid", Some("foo:bar"), None),
+        ("hybrid", None, Some("dev")),
+        ("fulltext", Some("rust engineer"), None),
+        ("fulltext", None, Some("dev")),
+        ("fuzzy", Some("langage"), Some("dev")),
+    ];
+
+    for (mode, text, tag) in cases {
+        let mut query = match text {
+            Some(text) => parsnip_core::SearchQuery::new(text),
+            None => parsnip_core::SearchQuery::empty(),
+        };
+        query = query
+            .with_mode(match mode {
+                "fuzzy" => parsnip_core::SearchMode::Fuzzy,
+                "fulltext" => parsnip_core::SearchMode::FullText,
+                _ => parsnip_core::SearchMode::Hybrid,
+            })
+            .in_project(project.id.clone());
+        if let Some(tag) = tag {
+            query = query.with_tag(tag);
+        }
+
+        let direct: Vec<String> = parsnip_search::run_search(&query, &all)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+
+        let over_rpc: Vec<String> = remote
+            .search(&query, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+
+        let mut arguments = serde_json::json!({"projectId": "default", "searchMode": mode});
+        if let Some(text) = text {
+            arguments["query"] = text.into();
+        }
+        if let Some(tag) = tag {
+            arguments["exactTags"] = serde_json::json!([tag]);
+        }
+        let response: serde_json::Value = reqwest::Client::new()
+            .post(format!("{base}/message"))
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "search_knowledge", "arguments": arguments}
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let text_block = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("tool result has no text: {response}"));
+        let tool_result: serde_json::Value = serde_json::from_str(text_block)
+            .unwrap_or_else(|e| panic!("tool result is not JSON ({e}): {text_block}"));
+        let over_tool: Vec<String> = tool_result["entities"]
+            .as_array()
+            .expect("entities array")
+            .iter()
+            .map(|e| e["name"].as_str().unwrap().to_string())
+            .collect();
+
+        let case = format!("mode {mode}, text {text:?}, tag {tag:?}");
+        assert_eq!(over_rpc, direct, "search/query differs: {case}");
+        assert_eq!(over_tool, direct, "search_knowledge differs: {case}");
+    }
+
+    // The filters and the fallback give results, so the comparison is not of empty lists.
+    let query = parsnip_core::SearchQuery::new("propcash")
+        .with_mode(parsnip_core::SearchMode::Hybrid)
+        .in_project(project.id.clone());
+    let found = remote.search(&query, None).await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].name, "propcashflow_note");
+}
+
+/// MCP clients that send no mode get the exact engine, as before.
+#[tokio::test]
+async fn search_tool_default_mode_stays_exact() {
+    let (base, backend) = spawn_daemon(None).await;
+    let project = backend.get_or_create_project("default").await.unwrap();
+    let mut entity = Entity::new(project.id.clone(), "alice", "note");
+    entity.add_observation("engineer who likes the rust language");
+    backend.save_entity(&entity).await.unwrap();
+
+    let call = |arguments: serde_json::Value| {
+        let base = base.clone();
+        async move {
+            let response: serde_json::Value = reqwest::Client::new()
+                .post(format!("{base}/message"))
+                .json(&serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "search_knowledge", "arguments": arguments}
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let text = response["result"]["content"][0]["text"].as_str().unwrap();
+            let result: serde_json::Value = serde_json::from_str(text).unwrap();
+            result["entities"].as_array().unwrap().len()
+        }
+    };
+
+    // The two words are not adjacent: the exact engine finds nothing, the index finds one.
+    assert_eq!(call(serde_json::json!({"query": "rust engineer"})).await, 0);
+    assert_eq!(
+        call(serde_json::json!({"query": "rust engineer", "searchMode": "hybrid"})).await,
+        1
+    );
+}

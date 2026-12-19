@@ -4,6 +4,8 @@
 
 pub mod error;
 pub mod exact;
+pub mod filter;
+pub mod run;
 pub mod traits;
 
 #[cfg(feature = "fuzzy")]
@@ -20,6 +22,8 @@ pub mod vector;
 
 pub use error::{SearchError, SearchResult};
 pub use exact::ExactSearchEngine;
+pub use filter::matches_type_and_tags;
+pub use run::run_search;
 pub use traits::{SearchEngine, SearchHit};
 
 #[cfg(feature = "fuzzy")]

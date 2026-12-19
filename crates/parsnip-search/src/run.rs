@@ -1,0 +1,395 @@
+//! One search function for the CLI, the daemon and the MCP server.
+//!
+//! The three callers had a copy of the mode switch each, and the copies were different.
+//! Now each caller gets its entities and calls [`run_search`], so the results are the same.
+
+use parsnip_core::{Entity, SearchMode, SearchQuery};
+
+use crate::error::SearchResult;
+use crate::exact::ExactSearchEngine;
+use crate::traits::SearchEngine;
+
+/// Run a search on `entities` with the engine that `query.mode` selects.
+///
+/// The caller applies the project scope: `entities` has only the projects to search.
+///
+/// - `exact`: the text is a part of the name, the type, an observation or a tag.
+/// - `fuzzy`: the nucleo matcher. Without the `fuzzy` feature, `exact` does the search.
+/// - `fulltext`: the tantivy index, in rank order. `exact` does the search when the query
+///   parser reports an error.
+/// - `hybrid`: as `fulltext`, and `exact` also does the search when the parsed query is
+///   empty or when the index gives no hit. Thus a part of a word still gives a result.
+/// - `vector`: no caller supplies embeddings, so `exact` does the search.
+///
+/// Without the `fulltext` feature, `exact` does the search for `fulltext` and `hybrid`.
+pub async fn run_search(query: &SearchQuery, entities: &[Entity]) -> SearchResult<Vec<Entity>> {
+    tracing::debug!(
+        mode = ?query.mode,
+        entities = entities.len(),
+        has_text = query.text.as_deref().is_some_and(|t| !t.trim().is_empty()),
+        type_filters = query.entity_types.len(),
+        tag_filters = query.tags.len(),
+        "search"
+    );
+
+    let results = match query.mode {
+        SearchMode::Fuzzy => run_fuzzy(query, entities).await?,
+        SearchMode::FullText | SearchMode::Hybrid => run_full_text(query, entities).await?,
+        SearchMode::Exact | SearchMode::Vector => {
+            ExactSearchEngine::new().search(query, entities).await?
+        }
+    };
+
+    tracing::debug!(mode = ?query.mode, results = results.len(), "search done");
+    Ok(results)
+}
+
+#[cfg(feature = "fuzzy")]
+async fn run_fuzzy(query: &SearchQuery, entities: &[Entity]) -> SearchResult<Vec<Entity>> {
+    crate::fuzzy::FuzzySearchEngine::new()
+        .search(query, entities)
+        .await
+}
+
+#[cfg(not(feature = "fuzzy"))]
+async fn run_fuzzy(query: &SearchQuery, entities: &[Entity]) -> SearchResult<Vec<Entity>> {
+    tracing::warn!("Fuzzy search is not in this build. The exact engine does the search.");
+    ExactSearchEngine::new().search(query, entities).await
+}
+
+#[cfg(feature = "fulltext")]
+async fn run_full_text(query: &SearchQuery, entities: &[Entity]) -> SearchResult<Vec<Entity>> {
+    use std::borrow::Cow;
+
+    use crate::filter::matches_type_and_tags;
+    use crate::fulltext::FullTextSearchEngine;
+
+    // The filters come first. Then the index has only the entities that can be a result,
+    // and the limit of the index query counts only those entities.
+    let filtered: Cow<[Entity]> = if query.entity_types.is_empty() && query.tags.is_empty() {
+        Cow::Borrowed(entities)
+    } else {
+        Cow::Owned(
+            entities
+                .iter()
+                .filter(|e| matches_type_and_tags(e, query))
+                .cloned()
+                .collect(),
+        )
+    };
+    let exact = ExactSearchEngine::new();
+
+    // No text (a search by tag only): the result is the filtered entities.
+    let text = match query.text.as_deref().map(str::trim) {
+        Some(text) if !text.is_empty() => text,
+        _ => {
+            let mut no_text = query.clone();
+            no_text.text = None;
+            return exact.search(&no_text, &filtered).await;
+        }
+    };
+
+    // The index is made for each query, in memory. An index on disk takes a writer lock
+    // in each process, and in remote mode the client must not have an index at all.
+    let outcome = FullTextSearchEngine::in_memory().and_then(|engine| {
+        engine.index_all(&filtered)?;
+        engine.query_ranked(text, &filtered, query.pagination.limit())
+    });
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            tracing::warn!("Full-text search failed ({error}). The exact engine does the search.");
+            return exact.search(query, &filtered).await;
+        }
+    };
+
+    let parser_failed = !outcome.parser_errors.is_empty();
+    let fall_back = match query.mode {
+        SearchMode::Hybrid => parser_failed || outcome.empty_query || outcome.hits.is_empty(),
+        _ => parser_failed,
+    };
+    if fall_back {
+        tracing::debug!(
+            parser_errors = ?outcome.parser_errors,
+            empty_query = outcome.empty_query,
+            hits = outcome.hits.len(),
+            "The exact engine does the search in place of the full-text index"
+        );
+        return exact.search(query, &filtered).await;
+    }
+
+    Ok(outcome.hits)
+}
+
+#[cfg(not(feature = "fulltext"))]
+async fn run_full_text(query: &SearchQuery, entities: &[Entity]) -> SearchResult<Vec<Entity>> {
+    tracing::warn!("Full-text search is not in this build. The exact engine does the search.");
+    ExactSearchEngine::new().search(query, entities).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parsnip_core::{ProjectId, SearchMode};
+
+    fn entity(project: &ProjectId, name: &str, entity_type: &str, obs: &[&str]) -> Entity {
+        let mut entity = Entity::new(project.clone(), name, entity_type);
+        for o in obs {
+            entity.add_observation(*o);
+        }
+        entity
+    }
+
+    fn tagged(mut entity: Entity, tags: &[&str]) -> Entity {
+        for tag in tags {
+            entity.add_tag(*tag);
+        }
+        entity
+    }
+
+    fn names(results: &[Entity]) -> Vec<&str> {
+        results.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    /// The modes that use the full-text index.
+    const INDEX_MODES: [SearchMode; 2] = [SearchMode::FullText, SearchMode::Hybrid];
+    const ALL_MODES: [SearchMode; 4] = [
+        SearchMode::Exact,
+        SearchMode::Fuzzy,
+        SearchMode::FullText,
+        SearchMode::Hybrid,
+    ];
+
+    fn corpus() -> Vec<Entity> {
+        let p = ProjectId::new();
+        vec![
+            tagged(
+                entity(&p, "alice", "Person", &["likes the rust language"]),
+                &["Dev", "core"],
+            ),
+            tagged(
+                entity(&p, "bob", "person", &["likes the go language"]),
+                &["dev"],
+            ),
+            tagged(
+                entity(&p, "acme", "company", &["sells language courses"]),
+                &["customer"],
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn each_mode_finds_a_word_of_an_observation() {
+        for mode in ALL_MODES {
+            let query = SearchQuery::new("rust").with_mode(mode);
+            let results = run_search(&query, &corpus()).await.unwrap();
+            if mode == SearchMode::Fuzzy {
+                // The fuzzy matcher also accepts texts that have the letters in sequence.
+                assert_eq!(results[0].name, "alice", "{:?}", names(&results));
+            } else {
+                assert_eq!(names(&results), ["alice"], "mode {mode:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn type_filter_applies_in_each_mode_and_ignores_case() {
+        for mode in ALL_MODES {
+            let query = SearchQuery::new("language")
+                .with_mode(mode)
+                .with_entity_type("PERSON");
+            let mut found = names(&run_search(&query, &corpus()).await.unwrap())
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            found.sort();
+            assert_eq!(found, ["alice", "bob"], "mode {mode:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tag_filter_applies_in_each_mode_and_ignores_case() {
+        for mode in ALL_MODES {
+            let query = SearchQuery::new("language")
+                .with_mode(mode)
+                .with_tag("CORE");
+            let results = run_search(&query, &corpus()).await.unwrap();
+            assert_eq!(names(&results), ["alice"], "mode {mode:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tag_only_search_gives_the_filtered_entities_in_each_mode() {
+        for mode in ALL_MODES {
+            let query = SearchQuery::empty().with_mode(mode).with_tag("dev");
+            let mut found = names(&run_search(&query, &corpus()).await.unwrap())
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            found.sort();
+            assert_eq!(found, ["alice", "bob"], "mode {mode:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn text_of_only_spaces_is_a_search_with_no_text() {
+        for mode in INDEX_MODES {
+            let query = SearchQuery::new("   ").with_mode(mode).with_tag("customer");
+            let results = run_search(&query, &corpus()).await.unwrap();
+            assert_eq!(names(&results), ["acme"], "mode {mode:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn special_characters_do_not_give_an_error() {
+        let queries = [
+            "foo:bar",
+            "a (b",
+            "x\"y",
+            "c++ [x]",
+            "kernel AND",
+            "name:",
+            "(",
+            ")",
+            "\"",
+            "[a TO",
+            "a^",
+            "~",
+            "-",
+            "+",
+            "*",
+            "\\",
+            "AND OR NOT",
+        ];
+        for mode in ALL_MODES {
+            for text in queries {
+                let query = SearchQuery::new(text).with_mode(mode);
+                let result = run_search(&query, &corpus()).await;
+                assert!(result.is_ok(), "mode {mode:?}, query {text:?}: {result:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn query_with_parser_errors_falls_back_to_exact() {
+        let p = ProjectId::new();
+        let entities = vec![
+            entity(&p, "ratio", "note", &["the scale is foo:bar here"]),
+            entity(&p, "other", "note", &["no match"]),
+        ];
+        for mode in INDEX_MODES {
+            let query = SearchQuery::new("foo:bar").with_mode(mode);
+            let results = run_search(&query, &entities).await.unwrap();
+            assert_eq!(names(&results), ["ratio"], "mode {mode:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn hybrid_falls_back_to_exact_for_a_part_of_a_word() {
+        let p = ProjectId::new();
+        let entities = vec![
+            entity(&p, "propcashflow_note", "note", &["rent table"]),
+            entity(&p, "other", "note", &["no match"]),
+        ];
+
+        let hybrid = SearchQuery::new("propcash").with_mode(SearchMode::Hybrid);
+        let results = run_search(&hybrid, &entities).await.unwrap();
+        assert_eq!(names(&results), ["propcashflow_note"]);
+
+        // Full-text has no fallback for a valid query with no hit.
+        let fulltext = SearchQuery::new("propcash").with_mode(SearchMode::FullText);
+        let results = run_search(&fulltext, &entities).await.unwrap();
+        assert!(results.is_empty(), "{:?}", names(&results));
+    }
+
+    #[tokio::test]
+    async fn hybrid_fallback_keeps_the_filters() {
+        let p = ProjectId::new();
+        let entities = vec![
+            tagged(entity(&p, "propcashflow_note", "note", &[]), &["keep"]),
+            tagged(entity(&p, "propcash_other", "note", &[]), &["drop"]),
+        ];
+        let query = SearchQuery::new("propcash")
+            .with_mode(SearchMode::Hybrid)
+            .with_tag("keep");
+        let results = run_search(&query, &entities).await.unwrap();
+        assert_eq!(names(&results), ["propcashflow_note"]);
+    }
+
+    #[tokio::test]
+    async fn one_name_in_two_projects_gives_two_results() {
+        let first = ProjectId::new();
+        let second = ProjectId::new();
+        let entities = vec![
+            entity(&first, "shared", "note", &["kernel notes of the first"]),
+            entity(&second, "shared", "note", &["kernel notes of the second"]),
+            entity(&second, "other", "note", &["no match"]),
+        ];
+        for mode in ALL_MODES {
+            let query = SearchQuery::new("kernel").with_mode(mode);
+            let results = run_search(&query, &entities).await.unwrap();
+            assert_eq!(results.len(), 2, "mode {mode:?}: {:?}", names(&results));
+            let mut projects: Vec<String> =
+                results.iter().map(|e| e.project_id.to_string()).collect();
+            projects.sort();
+            projects.dedup();
+            assert_eq!(
+                projects.len(),
+                2,
+                "mode {mode:?}: one result for each project"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn filter_selects_the_project_copy_that_has_the_tag() {
+        let first = ProjectId::new();
+        let second = ProjectId::new();
+        let entities = vec![
+            tagged(entity(&first, "shared", "note", &["kernel"]), &["a"]),
+            tagged(entity(&second, "shared", "note", &["kernel"]), &["b"]),
+        ];
+        for mode in INDEX_MODES {
+            let query = SearchQuery::new("kernel").with_mode(mode).with_tag("b");
+            let results = run_search(&query, &entities).await.unwrap();
+            assert_eq!(results.len(), 1, "mode {mode:?}");
+            assert_eq!(results[0].project_id, second, "mode {mode:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn index_modes_keep_the_rank_order() {
+        let p = ProjectId::new();
+        // The input order is the reverse of the rank order.
+        let entities = vec![
+            entity(
+                &p,
+                "weak",
+                "note",
+                &["kernel is one word in a long text about many other things here"],
+            ),
+            entity(&p, "strong", "note", &["kernel kernel kernel"]),
+        ];
+        for mode in INDEX_MODES {
+            let query = SearchQuery::new("kernel").with_mode(mode);
+            let results = run_search(&query, &entities).await.unwrap();
+            assert_eq!(names(&results), ["strong", "weak"], "mode {mode:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn equal_ranks_keep_the_input_order() {
+        let p = ProjectId::new();
+        let entities: Vec<Entity> = (0..40)
+            .map(|i| entity(&p, &format!("item{i:02}"), "note", &["kernel"]))
+            .collect();
+        let expected: Vec<String> = entities.iter().map(|e| e.name.clone()).collect();
+        for mode in INDEX_MODES {
+            let query = SearchQuery::new("kernel").with_mode(mode);
+            for _ in 0..3 {
+                let results = run_search(&query, &entities).await.unwrap();
+                assert_eq!(names(&results), expected, "mode {mode:?}");
+            }
+        }
+    }
+}

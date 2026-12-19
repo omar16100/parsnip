@@ -7,9 +7,7 @@ use parsnip_core::{
     validate_project_name, validate_tag, validate_traversal_depth, Direction, Entity, Project,
     Relation, SearchMode, SearchQuery, TraversalEngine, TraversalQuery, MAX_TRAVERSAL_DEPTH,
 };
-#[cfg(feature = "fulltext")]
-use parsnip_search::FullTextSearchEngine;
-use parsnip_search::{ExactSearchEngine, FuzzySearchEngine, SearchEngine};
+use parsnip_search::run_search;
 use parsnip_storage::remote::{StorageDispatcher, STORAGE_ERROR_CODE};
 use parsnip_storage::StorageBackend;
 use serde::{Deserialize, Serialize};
@@ -106,7 +104,8 @@ impl<S: StorageBackend + ?Sized + Send + Sync + 'static> McpServer<S> {
     /// at all, since the index lives with whoever owns the data. Both problems go away by
     /// running the query here.
     ///
-    /// Engine selection mirrors the CLI's so local and remote results match.
+    /// `parsnip_search::run_search` selects the engine, as it does for the local CLI path,
+    /// so local and remote results match.
     async fn handle_search_query(
         &self,
         id: serde_json::Value,
@@ -157,22 +156,8 @@ impl<S: StorageBackend + ?Sized + Send + Sync + 'static> McpServer<S> {
             Err(e) => return JsonRpcResponse::error(id, -32000, format!("Storage error: {e}")),
         };
 
-        let results = match query.mode {
-            SearchMode::Fuzzy => FuzzySearchEngine::new().search(&query, &entities).await,
-            #[cfg(feature = "fulltext")]
-            SearchMode::FullText | SearchMode::Hybrid => match FullTextSearchEngine::in_memory() {
-                Ok(engine) => engine.search(&query, &entities).await,
-                Err(e) => {
-                    tracing::warn!("full-text unavailable, falling back to exact: {e}");
-                    ExactSearchEngine::new().search(&query, &entities).await
-                }
-            },
-            #[cfg(not(feature = "fulltext"))]
-            SearchMode::FullText | SearchMode::Hybrid => {
-                ExactSearchEngine::new().search(&query, &entities).await
-            }
-            _ => ExactSearchEngine::new().search(&query, &entities).await,
-        };
+        // The same function as the local CLI path, so the two cannot differ.
+        let results = run_search(&query, &entities).await;
 
         match results {
             Ok(mut results) => {
@@ -351,35 +336,8 @@ impl<S: StorageBackend + ?Sized + Send + Sync + 'static> McpServer<S> {
             query = query.with_pagination(page, args.page_size.unwrap_or(100));
         }
 
-        // Perform search
-        let results = match query.mode {
-            SearchMode::Fuzzy => {
-                let engine = FuzzySearchEngine::new();
-                engine.search(&query, &entities).await
-            }
-            #[cfg(feature = "fulltext")]
-            SearchMode::FullText | SearchMode::Hybrid => match FullTextSearchEngine::in_memory() {
-                Ok(engine) => engine.search(&query, &entities).await,
-                Err(e) => {
-                    tracing::warn!(
-                        "Failed to create fulltext engine: {}, falling back to exact",
-                        e
-                    );
-                    let engine = ExactSearchEngine::new();
-                    engine.search(&query, &entities).await
-                }
-            },
-            #[cfg(not(feature = "fulltext"))]
-            SearchMode::FullText | SearchMode::Hybrid => {
-                tracing::warn!("Fulltext search not enabled, falling back to exact");
-                let engine = ExactSearchEngine::new();
-                engine.search(&query, &entities).await
-            }
-            _ => {
-                let engine = ExactSearchEngine::new();
-                engine.search(&query, &entities).await
-            }
-        };
+        // Perform search. The same function as the CLI and the `search/query` RPC.
+        let results = run_search(&query, &entities).await;
 
         match results {
             Ok(entities) => {

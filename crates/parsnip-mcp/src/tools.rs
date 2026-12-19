@@ -22,7 +22,7 @@ pub fn get_tools() -> Vec<Tool> {
                 "properties": {
                     "query": {"type": "string", "description": "Search text"},
                     "projectId": {"type": "string", "description": "Project name for data isolation (default: 'default'). Omit to search all projects."},
-                    "searchMode": {"type": "string", "enum": ["exact", "fuzzy"], "default": "exact"},
+                    "searchMode": {"type": "string", "enum": ["exact", "fuzzy", "fulltext", "hybrid"], "default": "exact"},
                     "fuzzyThreshold": {"type": "number", "description": "Fuzzy threshold (0.0-1.0)", "default": 0.3},
                     "exactTags": {"type": "array", "items": {"type": "string"}, "description": "Tags for exact-match filtering"},
                     "page": {"type": "number", "description": "Page number (0-indexed)"},
@@ -251,4 +251,25 @@ pub fn get_tools() -> Vec<Tool> {
             }),
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_tool_lists_each_search_mode() {
+        let tools = get_tools();
+        let search = tools
+            .iter()
+            .find(|t| t.name == "search_knowledge")
+            .expect("search_knowledge tool");
+        let mode = &search.input_schema["properties"]["searchMode"];
+        assert_eq!(
+            mode["enum"],
+            serde_json::json!(["exact", "fuzzy", "fulltext", "hybrid"])
+        );
+        // The default of the tool does not change: MCP clients that send no mode get exact.
+        assert_eq!(mode["default"], "exact");
+    }
 }

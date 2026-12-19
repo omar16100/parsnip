@@ -99,10 +99,18 @@ fn entity_get_table_is_unchanged_except_timestamps() {
 #[test]
 fn search_table_is_unchanged() {
     let dir = fixture();
+    // The exact mode was the default until 0.2.0. Its output is the same, byte for byte.
+    assert_eq!(
+        run(dir.path(), &["search", "likes", "--mode", "exact"]),
+        "Search results for 'likes' in default (2 found):\n  \
+         alice (person) [dev, core]\n  bob (person) [dev]\n"
+    );
+    // The default mode is hybrid from 0.3.0, and its results are in rank order: bob is
+    // first because his text is shorter. The format of each line is the same.
     assert_eq!(
         run(dir.path(), &["search", "likes"]),
         "Search results for 'likes' in default (2 found):\n  \
-         alice (person) [dev, core]\n  bob (person) [dev]\n"
+         bob (person) [dev]\n  alice (person) [dev, core]\n"
     );
 }
 

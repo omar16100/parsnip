@@ -2,8 +2,9 @@
 
 use async_trait::async_trait;
 
+use crate::filter::matches_type_and_tags;
 use crate::traits::{Result, SearchEngine};
-use parsnip_core::{Entity, SearchQuery, TagMatchMode};
+use parsnip_core::{Entity, SearchQuery};
 
 /// Simple exact substring search engine (stateless)
 pub struct ExactSearchEngine;
@@ -24,29 +25,9 @@ impl ExactSearchEngine {
     }
 
     fn matches_query(entity: &Entity, query: &SearchQuery) -> bool {
-        // Filter by entity type if specified
-        if !query.entity_types.is_empty() {
-            let type_match = query
-                .entity_types
-                .iter()
-                .any(|t| t.to_lowercase() == entity.entity_type.0.to_lowercase());
-            if !type_match {
-                return false;
-            }
-        }
-
-        // Filter by tags if specified
-        if !query.tags.is_empty() {
-            let search_tags: Vec<String> = query.tags.iter().map(|t| t.to_lowercase()).collect();
-            let entity_tags: Vec<String> = entity.tags.iter().map(|t| t.to_lowercase()).collect();
-
-            let tag_match = match query.tag_match_mode {
-                TagMatchMode::Any => search_tags.iter().any(|t| entity_tags.contains(t)),
-                TagMatchMode::All => search_tags.iter().all(|t| entity_tags.contains(t)),
-            };
-            if !tag_match {
-                return false;
-            }
+        // The type and tag filters are the same for all engines.
+        if !matches_type_and_tags(entity, query) {
+            return false;
         }
 
         // Filter by text if specified
