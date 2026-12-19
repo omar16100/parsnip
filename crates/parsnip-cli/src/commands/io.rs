@@ -10,6 +10,7 @@ use clap::Args;
 use serde::{Deserialize, Serialize};
 
 use crate::commands::not_found::refused;
+use crate::out::outln;
 use crate::view::OutputFormat;
 use crate::{AppContext, Cli};
 use parsnip_core::{Entity, Relation};
@@ -187,10 +188,12 @@ pub async fn run_import(args: &ImportArgs, _cli: &Cli, ctx: &AppContext) -> anyh
         );
     }
 
-    println!(
+    outln!(
         "Imported {} entities and {} relations from {:?}",
-        total_entities, total_relations, args.file
-    );
+        total_entities,
+        total_relations,
+        args.file
+    )?;
 
     Ok(())
 }
@@ -279,9 +282,9 @@ pub async fn run_export(args: &ExportArgs, cli: &Cli, ctx: &AppContext) -> anyho
         {
             std::fs::write(path, &content)?;
         }
-        println!("Exported to {:?}", path);
+        outln!("Exported to {:?}", path)?;
     } else {
-        println!("{}", content);
+        outln!("{}", content)?;
     }
 
     Ok(())
@@ -495,10 +498,12 @@ async fn import_from_knowledgegraph(args: &ImportArgs, ctx: &AppContext) -> anyh
         entity_count,
         relation_count
     );
-    println!(
+    outln!(
         "Imported {} entities and {} relations from knowledgegraph-mcp into project '{}'",
-        entity_count, relation_count, project_name
-    );
+        entity_count,
+        relation_count,
+        project_name
+    )?;
 
     Ok(())
 }

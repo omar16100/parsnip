@@ -10,6 +10,7 @@ mod auth;
 mod commands;
 mod config;
 mod exit;
+mod out;
 mod view;
 
 use commands::{completions, config as config_cmd, entity, io, project, relation, search};

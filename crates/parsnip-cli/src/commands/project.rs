@@ -3,6 +3,7 @@
 use clap::{Args, Subcommand};
 
 use crate::commands::not_found::refused;
+use crate::out::outln;
 use crate::view::{emit, CountRow, MutationView, ProjectListView, ProjectRow, ProjectStatsView};
 use crate::{AppContext, Cli};
 
@@ -69,7 +70,7 @@ pub async fn run(args: &ProjectArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Res
         ProjectCommands::Create { name, description } => {
             // Check if project already exists
             if ctx.storage.get_project(name).await?.is_some() {
-                println!("Project '{}' already exists", name);
+                outln!("Project '{}' already exists", name)?;
                 return Ok(());
             }
 
@@ -109,11 +110,11 @@ pub async fn run(args: &ProjectArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Res
             config.save()?;
 
             tracing::info!("Set default project to: {}", name);
-            println!("Default project set to: {}", name);
-            println!(
+            outln!("Default project set to: {}", name)?;
+            outln!(
                 "Config saved to: {}",
                 crate::config::config_file_path().display()
-            );
+            )?;
         }
         ProjectCommands::Delete { name, force } => {
             // Check if project exists
@@ -129,11 +130,13 @@ pub async fn run(args: &ProjectArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Res
             let relation_count = ctx.storage.get_all_relations(&project.id).await?.len();
 
             if !force {
-                println!(
+                outln!(
                     "Project '{}' has {} entities and {} relations",
-                    name, entity_count, relation_count
-                );
-                println!("Use --force to confirm deletion");
+                    name,
+                    entity_count,
+                    relation_count
+                )?;
+                outln!("Use --force to confirm deletion")?;
                 return Ok(());
             }
 

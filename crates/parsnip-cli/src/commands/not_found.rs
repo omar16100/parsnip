@@ -6,6 +6,7 @@
 use parsnip_core::{Entity, ProjectId};
 
 use crate::exit::{SilentExit, EXIT_REFUSED};
+use crate::out::outln;
 use crate::AppContext;
 
 /// Report that an entity is not in the project. Return the error that ends the command.
@@ -18,20 +19,33 @@ pub async fn entity_not_found(
     label: &str,
     name: &str,
 ) -> anyhow::Error {
-    println!("{label} '{name}' not found in project '{project}'");
+    tracing::info!("{label} '{name}' not found in project '{project}'");
+    match print_entity_not_found(ctx, project, label, name).await {
+        Ok(()) => SilentExit(EXIT_REFUSED).into(),
+        // The write to stdout failed (for example a closed pipe). That error ends the
+        // command.
+        Err(error) => error.into(),
+    }
+}
+
+async fn print_entity_not_found(
+    ctx: &AppContext,
+    project: &str,
+    label: &str,
+    name: &str,
+) -> std::io::Result<()> {
+    outln!("{label} '{name}' not found in project '{project}'")?;
 
     match projects_with_entity(ctx, name, project).await {
         Ok(projects) => {
             if let Some(hint) = project_hint(&projects) {
-                println!("{hint}");
+                outln!("{hint}")?;
             }
         }
         // The hint is an aid only. Its failure must not hide the "not found" result.
         Err(error) => tracing::warn!("Could not look for '{name}' in other projects: {error}"),
     }
-
-    tracing::info!("{label} '{name}' not found in project '{project}'");
-    SilentExit(EXIT_REFUSED).into()
+    Ok(())
 }
 
 /// Find the project of a command that only lists: `search`, `entity list` and
@@ -79,9 +93,11 @@ pub fn note_missing_project(project: &str) {
 /// Report a result that has one message line: a project that is not found, or a change
 /// that the command refuses. Return the error that ends the command with exit code 1.
 pub fn refused(message: &str) -> anyhow::Error {
-    println!("{message}");
     tracing::info!("{message}");
-    SilentExit(EXIT_REFUSED).into()
+    match outln!("{message}") {
+        Ok(()) => SilentExit(EXIT_REFUSED).into(),
+        Err(error) => error.into(),
+    }
 }
 
 /// The hint line for the projects that have the entity. `None` when there is no project.

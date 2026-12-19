@@ -58,8 +58,10 @@ pub fn emit<V: Render>(view: &V, format: OutputFormat) -> anyhow::Result<()> {
     match format {
         OutputFormat::Table => view.table(&mut out)?,
         OutputFormat::Json => {
-            serde_json::to_writer_pretty(&mut out, view)?;
-            writeln!(out)?;
+            // Made in memory first: a write error then is an `io::Error`, and `main` can
+            // see a closed pipe. `to_writer_pretty` puts it in a `serde_json::Error`.
+            let text = serde_json::to_string_pretty(view)?;
+            writeln!(out, "{text}")?;
         }
         OutputFormat::Csv => match view.csv(&mut out) {
             Some(result) => result?,

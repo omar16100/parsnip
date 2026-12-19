@@ -1588,3 +1588,126 @@ fn c8_stdio_proxy_uses_the_token_file() {
     assert!(text.contains("\"projects\""), "{text}");
     assert!(!stdout.contains(REJECTED) && !stderr.contains(REJECTED));
 }
+
+// ── C9: closed pipe ────────────────────────────────────────────────────────────
+
+/// A database whose export and whose search table are much larger than a pipe buffer
+/// (64 KiB), so the process is in a write to stdout when the reader goes away.
+fn large_fixture() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    // 45 tags of 60 characters: each line of the search table is more than 2.7 kB.
+    let tags: Vec<String> = (0..45)
+        .map(|t| format!("tag{t:02}{}", "x".repeat(55)))
+        .collect();
+    let entities: Vec<serde_json::Value> = (0..150)
+        .map(|i| {
+            serde_json::json!({
+                "name": format!("bulk_entity_{i:03}"),
+                "entityType": "note",
+                "observations": [format!("bulk observation {i} {}", "y".repeat(400))],
+                "tags": tags,
+            })
+        })
+        .collect();
+    let file = dir.path().join("bulk.json");
+    std::fs::write(
+        &file,
+        serde_json::json!({
+            "version": "1.0",
+            "projects": [{"name": "default", "entities": entities, "relations": []}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    stdout_of(local(dir.path()).arg("import").arg(&file));
+    dir
+}
+
+/// Start the command with a pipe on stdout, read one line, then close the pipe. This is
+/// what `parsnip ... | head -1` does.
+fn read_one_line_then_close(cmd: &mut std::process::Command) -> (String, Finished) {
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::Stdio;
+
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn parsnip");
+
+    let mut first_line = String::new();
+    {
+        let mut reader = BufReader::with_capacity(512, child.stdout.take().unwrap());
+        reader.read_line(&mut first_line).unwrap();
+        // The reader goes out of scope here. That closes the read end of the pipe.
+    }
+
+    let status = child.wait().unwrap();
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    (
+        first_line,
+        Finished {
+            code: status.code(),
+            stdout: String::new(),
+            stderr,
+        },
+    )
+}
+
+#[test]
+fn c9_fixture_output_is_larger_than_a_pipe_buffer() {
+    let dir = large_fixture();
+    let export = stdout_of(local(dir.path()).arg("export"));
+    assert!(
+        export.len() > 256 * 1024,
+        "export is {} bytes",
+        export.len()
+    );
+    let table = stdout_of(local(dir.path()).args(["search", "note", "--all-projects"]));
+    assert!(table.len() > 256 * 1024, "table is {} bytes", table.len());
+}
+
+#[test]
+fn c9_export_to_a_closed_pipe_exits_0_with_no_error_text() {
+    let dir = large_fixture();
+    let (first_line, result) = read_one_line_then_close(local(dir.path()).arg("export"));
+    assert_eq!(first_line, "{\n");
+    assert_eq!(result.code, Some(0), "stderr: {}", result.stderr);
+    assert_eq!(result.stderr, "");
+}
+
+#[test]
+fn c9_search_to_a_closed_pipe_exits_0_with_no_error_text() {
+    let dir = large_fixture();
+    let (first_line, result) =
+        read_one_line_then_close(local(dir.path()).args(["search", "note", "--all-projects"]));
+    assert_eq!(
+        first_line,
+        "Search results for 'note' in all projects (100 found):\n"
+    );
+    assert_eq!(result.code, Some(0), "stderr: {}", result.stderr);
+    assert_eq!(result.stderr, "");
+}
+
+#[test]
+fn c9_other_formats_to_a_closed_pipe_exit_0_with_no_error_text() {
+    let dir = large_fixture();
+    for args in [
+        vec!["--format", "json", "search", "note", "--all-projects"],
+        vec!["--format", "csv", "search", "note", "--all-projects"],
+        vec!["--format", "csv", "export"],
+        vec!["--format", "graphml", "export"],
+        vec!["entity", "list"],
+        vec!["--format", "json", "entity", "list"],
+    ] {
+        let (_, result) = read_one_line_then_close(local(dir.path()).args(&args));
+        assert_eq!(result.code, Some(0), "{args:?} stderr: {}", result.stderr);
+        assert_eq!(result.stderr, "", "{args:?}");
+    }
+}

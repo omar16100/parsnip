@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use clap::Args;
 
 use crate::commands::not_found::project_for_list;
+use crate::out::outln;
 use crate::view::{emit, SearchHit, SearchHitRelation, SearchView};
 use crate::{AppContext, Cli};
 use parsnip_core::{ProjectId, Relation, SearchMode, SearchQuery};
@@ -91,7 +92,7 @@ pub async fn run(args: &SearchArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
     } else if !args.tag.is_empty() {
         SearchQuery::empty()
     } else {
-        println!("Please provide a search query or tags");
+        outln!("Please provide a search query or tags")?;
         return Ok(());
     };
 

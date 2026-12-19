@@ -1,10 +1,8 @@
 //! Shell completions command
 
+use crate::Cli;
 use clap::{Args, CommandFactory, ValueEnum};
 use clap_complete::{generate, Shell};
-use std::io;
-
-use crate::Cli;
 
 #[derive(Args)]
 pub struct CompletionsArgs {
@@ -37,6 +35,10 @@ impl From<ShellType> for Shell {
 pub fn run(args: &CompletionsArgs) -> anyhow::Result<()> {
     let mut cmd = Cli::command();
     let shell: Shell = args.shell.into();
-    generate(shell, &mut cmd, "parsnip", &mut io::stdout());
+    // `generate` panics when its writer fails, so it writes to memory. Then one write to
+    // stdout returns the error (for example a closed pipe).
+    let mut script = Vec::new();
+    generate(shell, &mut cmd, "parsnip", &mut script);
+    crate::out::bytes(&script)?;
     Ok(())
 }

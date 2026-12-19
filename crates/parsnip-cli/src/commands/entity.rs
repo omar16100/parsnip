@@ -3,6 +3,7 @@
 use clap::{Args, Subcommand};
 
 use crate::commands::not_found::{entity_not_found, project_for_entity, project_for_list, refused};
+use crate::out::outln;
 use crate::view::{
     emit, EntityDetailView, EntityListView, EntityRow, MutationView, ObservationRow,
 };
@@ -229,7 +230,7 @@ pub async fn run(args: &EntityArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
                     return Err(entity_not_found(ctx, &cli.project, "Entity", name).await);
                 }
 
-                println!("Use --force to confirm deletion of entity '{}'", name);
+                outln!("Use --force to confirm deletion of entity '{}'", name)?;
                 return Ok(());
             }
 
@@ -288,7 +289,7 @@ pub async fn run(args: &EntityArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
                         if entity.remove_tag(tag) {
                             changes.push(format!("removed tag: {}", tag));
                         } else {
-                            println!("Tag '{}' not found on entity", tag);
+                            outln!("Tag '{}' not found on entity", tag)?;
                         }
                     }
 
@@ -299,7 +300,7 @@ pub async fn run(args: &EntityArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
                     }
 
                     if changes.is_empty() {
-                        println!("No changes specified");
+                        outln!("No changes specified")?;
                         return Ok(());
                     }
 
