@@ -19,7 +19,7 @@
 ### CLI defects found in agent use (branch `fix/agent-cli-defects`)
 Plan: [docs/19122026_agent_cli_defects_plan.md](docs/19122026_agent_cli_defects_plan.md). An audit of 1,679 agent calls found
 that 13.5% failed, mostly from exit code 0 on "not found", silent replace in `entity add`, hyphen values and project scope.
-Tests are in `crates/parsnip-cli/tests/agent_usability.rs`; the shared helpers are in `crates/parsnip-cli/tests/common/mod.rs`.
+Tests are in `crates/parsnip-cli/tests/agent_usability.rs`, `agent_usability_search.rs`, `agent_usability_token.rs` and `agent_review.rs`; the shared helpers are in `crates/parsnip-cli/tests/common/mod.rs`.
 
 - [x] C1 "not found" on stdout with exit code 1 and a project hint (`3e0b307`)
 - [x] C2 hyphen values for `--obs`, `--add-obs`, the `observe` content and the `search` query (`0987142`)
@@ -32,10 +32,26 @@ Tests are in `crates/parsnip-cli/tests/agent_usability.rs`; the shared helpers a
 - [x] C9 closed pipe gives exit code 0 (`10c55f8`)
 - [x] C10 `entity delete --force` and `relation delete` on a thing that does not exist (`30add88`)
 - [x] C11 version 0.3.0, CHANGELOG, README, llms.txt, site text, c4model; `--no-default-features` build compiles
+Review corrections (two code reviews of the 11 commits; plan section "Review corrections"):
+
+- [x] F1 token file only for a loopback server; no proxy for a loopback daemon (`2da715b`)
+- [x] F2 the query text is plain words, no query parser (`10ee1e7`)
+- [x] F3 `hybrid` keeps each exact match (`2afa043`)
+- [x] F4 index cost: no index for an empty set, 15 MB budget, `spawn_blocking` in the daemon (`d5e94a3`)
+- [x] F5 exact rule for a closed pipe; a closed stderr does not stop the program (`78d55c5`)
+- [x] F6 capability `search/v2`; default mode `exact` on an older daemon (`b512758`)
+- [x] F7 five results of output and exit codes (`735704b`)
+- [x] F8 `--limit` above 100 (`3625178`)
+- [x] F9 `storage/mutate_entity`: an entity change is one step on the daemon (`7175b6d`)
+- [x] F10 `storage/save_project` checks the name of a new project (`6d02e4c`)
+- [x] F11 stronger tests; `agent_usability.rs` is three files (`e3afb24`)
+- [x] F12 CHANGELOG, README, llms.txt, site text, c4model, plan
 - [ ] Not done: push, pull request, release 0.3.0 (set the CHANGELOG date and add the `[0.3.0]` link), install the new binary, restart the daemon
-- [ ] Follow-up: `search --limit` above 100 gives 100 results at most (default page size of the engines)
-- [ ] Follow-up: MCP read tools (`read_graph`, `search_knowledge` with `projectId`) still create a project
-- [ ] Follow-up: `entity delete` and `project delete` with no `--force`, and `search` with no query, give exit code 0
+- [ ] Follow-up: `import --merge` replaces an entity of the same name; `import` ignores `-p`
+- [ ] Follow-up: MCP read tools (`read_graph`, `open_nodes`, `search_knowledge` with `projectId`) still create a project
+- [ ] Follow-up: MCP `search_knowledge` ignores `pageSize` with no `page`
+- [ ] Follow-up: clients older than 0.3.0, and the MCP tools that change an entity, still use read-then-save
+- [ ] Follow-up: `hybrid` and `fulltext` do not apply the page number of a query
 - [ ] Follow-up: decide if `search --unknown-flag` must be a usage error (it is a text query now)
 
 ### Remote client mode (branch `feat/remote-client-mode`)

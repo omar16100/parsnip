@@ -13,7 +13,8 @@ share one version.
 
 This version changes the results of the CLI for programs that read its exit code and its
 output: scripts and coding agents. An audit of the `parsnip` calls that coding agents make
-found the defects. The plan is in `docs/19122026_agent_cli_defects_plan.md`.
+found the defects (C1 to C11), and two code reviews of the changes found more (F1 to F10).
+The plan is in `docs/19122026_agent_cli_defects_plan.md`.
 
 Behaviour changes. Read these before you upgrade a script or the instructions of an agent:
 
@@ -25,8 +26,17 @@ Behaviour changes. Read these before you upgrade a script or the instructions of
 - `entity add`. When an entity with the name is in the project, the command changes
   nothing and gives exit code 1 (it replaced the entity with no message). Use
   `entity observe` to add an observation, or `entity add --replace` to replace.
+- `entity delete` and `project delete` with no `--force` give exit code 1 (it was 0). They
+  delete nothing, as before.
+- `project use NAME` has no effect, says so and gives exit code 1. It printed
+  `Default project set to`, and no command read that value. Give `-p NAME` on each command.
 - Search default. `search` uses `--mode hybrid` when there is no `--mode` (it was `exact`).
-  The `hybrid` and `fulltext` results are in rank order, best match first.
+  `hybrid` gives the full-text hits in rank order, then each exact match that is not in
+  that list. Against a daemon that is older than 0.3.0 the default stays `exact`.
+- Search text. In `hybrid` and `fulltext` the query text is plain words. It is not a query
+  language: `"a phrase"`, `field:word`, `AND`, `-word` and parentheses have no special
+  function. In 0.2.0 `fulltext` used the query syntax of tantivy.
+- `search` with no query, no `--tag` and no `--type` gives exit code 1 (it was 0).
 - Read commands on a project that does not exist. They do not create the project. `search`,
   `entity list` and `relation list` print their empty result, print
   `Project 'x' does not exist.` on stderr and give exit code 0. The other commands give the
@@ -43,25 +53,44 @@ Behaviour changes. Read these before you upgrade a script or the instructions of
   `name (type) [tags] @project`. The JSON output of `search` has a `project` field in each
   result, and the CSV output has a new last column `project`. A search in one project keeps
   its table (C5).
-- Token file for remote clients. The client token sources are, in this order:
-  `--auth-token`, `PARSNIP_AUTH_TOKEN`, the file in `PARSNIP_AUTH_TOKEN_FILE`, the file in
-  the new config key `auth_token_file`. The file content is trimmed. A token file that is
-  empty or that cannot be read is an error when it is the selected source (C8).
-- One retry with the file token. When the daemon answers HTTP 401, and the token came from
-  `PARSNIP_AUTH_TOKEN`, and the host of the server URL is `127.0.0.1`, `::1` or
-  `localhost`, and a token file gives a different token, the client sends the request a
-  second time with the file token and keeps that token. There is no retry for a token from
-  `--auth-token` and no retry for a different host, so the local secret does not go to a
-  different host (C8).
+- `search --type T` with no query and no tag gives the entities of that type. The heading
+  is `Search results for type 'T' in ...` (F7).
+- Token file for a client of a daemon on the same machine. The client token sources are, in
+  this order: `--auth-token`, `PARSNIP_AUTH_TOKEN`, the file in `PARSNIP_AUTH_TOKEN_FILE`,
+  the file in the new config key `auth_token_file`. The file content is trimmed. A token
+  file that is empty or that cannot be read is an error when it is the selected source
+  (C8).
+- The token file is used only when the host of the server URL is loopback (`127.0.0.1`,
+  `::1` or `localhost`). For a different host the file is not read and no file token is
+  sent. When that daemon refuses the request, the message says that the token file is
+  only for a loopback server and that `--auth-token` or `PARSNIP_AUTH_TOKEN` is
+  necessary (F1).
+- One retry with the file token. When a loopback daemon answers HTTP 401, and the token
+  came from `PARSNIP_AUTH_TOKEN`, and a token file gives a different token, the client
+  sends the request a second time with the file token and keeps that token. There is no
+  retry for a token from `--auth-token` (C8).
 - `parsnip config get`, `set` and `list` have the key `auth_token_file` (C8).
 - MCP tool `search_knowledge`: the `searchMode` list has `fulltext` and `hybrid`. The
   server accepted these values before; the schema did not list them (C4).
-- Library API. `parsnip-search`: `run_search`, `matches_type_and_tags`,
-  `FullTextSearchEngine::index_all`, `FullTextSearchEngine::query_ranked` and
-  `FullTextOutcome`. `parsnip-storage`: `RemoteStorage::connect_with_fallback`,
-  `HttpTransport::with_fallback_token` and `remote::client::is_loopback_url`.
-  `parsnip-core`: `ValidationError::EmptyProjectName` and
-  `ValidationError::ProjectNameWhitespace`.
+- Storage RPC: one new method, `storage/mutate_entity`. It reads an entity, changes it and
+  saves it under a lock of the daemon. Its input is the project id, the entity name, an
+  optional create part (type, replace), observations and tags to add, tags to remove and an
+  optional new type. Its result is `created`, `updated` (with the list of changes),
+  `already_exists` or `not_found`. The existing methods and the storage format do not
+  change (F9).
+- `/health` has two new capabilities: `search/v2` (the search of this version) and
+  `storage/v2` (the method `storage/mutate_entity`) (F6, F9).
+- Library API. `parsnip-search`: `run_search`, `run_search_blocking`,
+  `run_search_off_thread`, `matches_type_and_tags`, `ExactSearchEngine::matches`,
+  `search_blocking` on the exact and the fuzzy engine, `FullTextSearchEngine::index_all`,
+  `FullTextSearchEngine::query_ranked`, `FullTextOutcome`, `MAX_QUERY_CHARS`,
+  `MAX_QUERY_TERMS` and `IN_MEMORY_WRITER_BUDGET_BYTES`. `parsnip-storage`:
+  `StorageBackend::mutate_entity` (with a default implementation), `EntityMutation`,
+  `EntityCreate`, `EntityMutationOutcome`, `RemoteStorage::connect_with_options`,
+  `connect_with_fallback`, `has_capability` and `with_transport_and_capabilities`,
+  `ConnectOptions`, `HttpTransport::with_fallback_token` and
+  `with_rejected_token_note`, and `remote::client::is_loopback_url`. `parsnip-core`:
+  `ValidationError::EmptyProjectName` and `ValidationError::ProjectNameWhitespace`.
 
 ### Changed
 
@@ -75,35 +104,64 @@ Behaviour changes. Read these before you upgrade a script or the instructions of
   is a usage error with exit code 2 (it gave `exact` results). The default is `hybrid`.
   `SearchMode::default()` in `parsnip-core` stays `exact`, so an MCP client that sends no
   `searchMode` gets the same results as before (C4).
-- `hybrid` uses the full-text index, and uses the exact engine when the query parser
-  reports an error, when the parsed query is empty or when the index gives no hit. Thus a
-  part of a word (`propcash` for `propcashflow_note`) gives a result. `fulltext` uses the
-  exact engine only when the query parser reports an error (C4).
-- `hybrid` and `fulltext` results keep the rank order of the index. Results with an equal
-  score keep the order of the storage. Before, all results had the order of the
-  storage (C4).
+- `hybrid` gives the hits of the full-text index first, in rank order, then each exact
+  match that is not in that list. Thus `hybrid` has all that `exact` finds, for example a
+  part of a word (`propcash` for `propcashflow_note`). `fulltext` gives the ranked hits
+  only. Results with an equal score keep the order of the storage. In 0.2.0 `hybrid` ran
+  the full-text search, and its results had the order of the storage (C4, F3).
+- In `hybrid` and `fulltext` the query text is plain words. The tokenizer of the index
+  splits the text, and each word is one optional term. The query syntax of tantivy is not
+  read: `-m` is the word `m` and not "not m", and `name:alice` is two words. The index
+  reads 2,000 characters and 64 different words of a query at most. A text with no word
+  uses the exact engine (C4, F2).
 - The CLI, the daemon RPC `search/query` and the MCP tool `search_knowledge` call one
-  function, `parsnip_search::run_search`, so they give the same results (C4).
+  function of `parsnip-search`, so they give the same results (C4).
 - The type filter and the tag filter ignore case in all search modes. In `fuzzy` they were
   case-sensitive (C4).
+- A search with no `--mode` against a daemon that has no `search/v2` (a daemon older than
+  0.3.0) uses `exact`, and one note on stderr says that the daemon is older. An explicit
+  `--mode` goes to the daemon as it is (F6).
+- `search --limit N` sets the page size of the search, so a limit above 100 gives more
+  than 100 results. The maximum is 1,000; a larger limit is cut to it, with a note on
+  stderr. The fuzzy engine stops at the page size, as the other engines do (F8).
 - Only `entity add`, `project create` and `import` create a project. `search`,
   `entity list/get/observe/update/delete`, `relation add/delete/list/traverse/find-path`,
   `project stats/use/delete` and `export` look for the project and do not create it (C6).
 - Project names. A new project cannot have an empty name or a name with whitespace at the
   start or the end. The check runs where a project is made: `project create`,
-  `entity add` to a new project, `import`, and the storage RPC
-  `storage/get_or_create_project` of the daemon (thus also the MCP tools). Lookup and
-  delete have no check, so `project delete "" --force` removes such a project from an old
-  database. `import` checks all project names before it writes (C7).
+  `entity add` to a new project, `import`, and the storage RPC methods
+  `storage/get_or_create_project` and `storage/save_project` of the daemon (thus also the
+  MCP tools). Lookup and delete have no check, so `project delete "" --force` removes such
+  a project from an old database. `import` checks all project names before it writes
+  (C7, F10).
 - The MCP tool `create_entities` gets the project name check from the storage dispatcher.
   Its message for a name that is too long now starts with `Project error:` (C7).
+- `entity add`, `entity observe` and `entity update` change the entity with one storage
+  call (`mutate_entity`). Through a daemon of 0.3.0 that is one request, and the daemon
+  does the read and the save under a lock. Their output does not change (F9).
+- `entity delete` and `project delete` with no `--force` keep their message and give exit
+  code 1 (F7).
+- `project use NAME` writes no config file. It prints that it has no effect in this
+  version and gives exit code 1 (F7).
+- `search` with no query, no tag and no type prints
+  `Please provide a search query, --tag or --type` and gives exit code 1 (F7).
+- `entity update --remove-tag T` for a tag that the entity does not have: the note
+  `Tag 'T' not found on entity` goes to stderr. On stdout it was before the JSON of
+  `--format json` (F7).
+- `config get KEY` for a key that is known and not set prints `(not set)` with exit code 0.
+  It said `Unknown config key` (F7).
 - The message for a token that the daemon refuses also names `PARSNIP_AUTH_TOKEN_FILE` and
   `auth_token_file`. An empty `PARSNIP_AUTH_TOKEN` is the same as no variable for a
   client (C8).
+- A client does not use a proxy (`HTTP_PROXY` and related variables) for a daemon on a
+  loopback address (F1).
+- The index for a `hybrid` or `fulltext` query has one writer thread with a memory budget
+  of 15 MB (it was 50 MB). No index is made when no entity passes the filters. The daemon
+  runs the index build and the search on a blocking thread (F4).
 - `FullTextSearchEngine::search` with no query text gives the entities that pass the type
-  and tag filters (it gave no entity). It uses the tolerant query parser and does not
+  and tag filters (it gave no entity). It reads the text as plain words and does not
   return `SearchError::Query` for text such as `foo:bar`. `HybridSearchEngine` and the
-  full-text engine identify a result by project and name, not by name only (C4).
+  full-text engine identify a result by project and name, not by name only (C4, F2).
 - Breaking for library users: `ValidationError` has two new variants, and
   `validate_project_name` refuses an empty name and whitespace at the start or the end.
 
@@ -117,7 +175,7 @@ Behaviour changes. Read these before you upgrade a script or the instructions of
 - `search --tag x` with no query text gave no result with `--mode hybrid` and
   `--mode fulltext` (C4).
 - A query with `:`, `(`, `"` or `[` failed with a parser error in `hybrid` and `fulltext`,
-  for example `foo:bar`, `a (b` and `c++ [x]` (C4).
+  for example `foo:bar`, `a (b` and `c++ [x]` (C4, F2).
 - The full-text engine identified a hit by its name only. An entity with the same name in
   a different project was a result also when its text did not match. A hit now has the
   key (project, name). A search in all projects showed such entities with no project
@@ -127,15 +185,34 @@ Behaviour changes. Read these before you upgrade a script or the instructions of
 - `search` looked for its project two times (C6).
 - `parsnip export | head -1` stopped with a panic (the release build ends with an abort
   signal), and `parsnip search x --all-projects | head -1` printed `Error: Broken pipe`
-  with exit code 1. A closed pipe on stdout now ends the command with exit code 0 and no
-  error text (C9).
+  with exit code 1. When the reader of stdout closes the pipe, a command that succeeds
+  ends with exit code 0 and no error text (C9).
+- A closed stderr stopped the program with a panic: `parsnip -p nope entity list 2>&1 |
+  head -0` ended with SIGABRT in the release build. A failed write to stderr is ignored
+  (F5).
 - `entity delete NAME --force` printed `Deleted entity` for an entity that does not exist.
   It gives the "not found" result with exit code 1 (C10).
 - `relation delete` printed `Deleted relation` for a relation that does not exist. It
   prints `Relation 'a -[t]-> b' not found in project 'p'` and gives exit code 1 (C10).
+- Two clients of one daemon that changed one entity at the same time lost a change: the
+  CLI read the entity and saved it in two requests. With a daemon and a client of 0.3.0,
+  `entity add`, `entity observe` and `entity update` are one step on the daemon (F9).
 - `cargo check -p parsnip-cli --no-default-features` did not compile (no storage feature).
   Such a build compiles now, and a command that needs the local database gives an error
   that names the `redb` and `sqlite` features.
+
+### Known limitations
+
+- A client older than 0.3.0, and the MCP tools `add_observations`, `add_tags`,
+  `remove_tags` and `delete_observations`, read an entity and save it in separate steps.
+  Two such writers at the same moment can lose a change.
+- `import --merge` replaces an entity that has the same name, and `import` ignores `-p`
+  (use `--target-project`).
+- The MCP read tools (`read_graph`, `open_nodes`, `search_knowledge` with `projectId`)
+  create a project that does not exist.
+- The MCP tool `search_knowledge` ignores `pageSize` when there is no `page`.
+- In `hybrid` and `fulltext`, the page number of a search is not applied: the result is
+  the first page.
 
 ## [0.2.0] - 2026-09-27
 
