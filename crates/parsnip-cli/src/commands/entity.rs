@@ -224,12 +224,14 @@ pub async fn run(args: &EntityArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
         EntityCommands::Delete { name, force } => {
             let project_id = project_for_entity(ctx, &cli.project, "Entity", name).await?;
 
-            if !force {
-                // Check if entity exists first
-                if ctx.storage.get_entity(name, &project_id).await?.is_none() {
-                    return Err(entity_not_found(ctx, &cli.project, "Entity", name).await);
-                }
+            // The check comes before --force. The storage backends delete a name that is
+            // not there with no error, so without this check the command printed
+            // "Deleted entity" for an entity that was never there.
+            if ctx.storage.get_entity(name, &project_id).await?.is_none() {
+                return Err(entity_not_found(ctx, &cli.project, "Entity", name).await);
+            }
 
+            if !force {
                 outln!("Use --force to confirm deletion of entity '{}'", name)?;
                 return Ok(());
             }

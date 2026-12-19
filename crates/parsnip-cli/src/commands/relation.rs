@@ -180,13 +180,28 @@ pub async fn run(args: &RelationArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Re
             emit(&view, cli.format)?;
         }
         RelationCommands::Delete { from, to, r#type } => {
-            let Some(project_id) = ctx.find_project_id(&cli.project).await? else {
-                note_missing_project(&cli.project);
-                return Err(refused(&format!(
+            let relation_not_found = || {
+                refused(&format!(
                     "Relation '{} -[{}]-> {}' not found in project '{}'",
                     from, r#type, to, cli.project
-                )));
+                ))
             };
+            let Some(project_id) = ctx.find_project_id(&cli.project).await? else {
+                note_missing_project(&cli.project);
+                return Err(relation_not_found());
+            };
+
+            // The storage backends delete a relation that is not there with no error, so
+            // the command looks for it first. One call gives the relations of the source.
+            let exists = ctx
+                .storage
+                .get_relations_for_entity(from, &project_id)
+                .await?
+                .iter()
+                .any(|r| r.from_name == *from && r.to_name == *to && r.relation_type == *r#type);
+            if !exists {
+                return Err(relation_not_found());
+            }
 
             ctx.storage
                 .delete_relation(from, to, r#type, &project_id)

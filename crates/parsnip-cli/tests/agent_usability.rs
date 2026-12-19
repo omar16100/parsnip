@@ -1711,3 +1711,115 @@ fn c9_other_formats_to_a_closed_pipe_exit_0_with_no_error_text() {
         assert_eq!(result.stderr, "", "{args:?}");
     }
 }
+
+// ── C10: delete of things that do not exist ────────────────────────────────────
+
+#[test]
+fn c10_entity_delete_force_on_a_missing_entity_is_not_found() {
+    let dir = TempDir::new().unwrap();
+    add_local(dir.path(), "default", "seed");
+    add_local(dir.path(), "work", "x");
+
+    let result = finish(local(dir.path()).args(["entity", "delete", "x", "--force"]));
+    assert_not_found(&result, "Entity 'x' not found in project 'default'");
+    assert!(
+        !result.stdout.contains("Deleted entity"),
+        "{}",
+        result.stdout
+    );
+    assert!(
+        result
+            .stdout
+            .contains("Found in project: work (use -p work)"),
+        "{}",
+        result.stdout
+    );
+
+    // The entity with this name in the other project is not deleted.
+    stdout_of(local(dir.path()).args(["-p", "work", "entity", "get", "x"]));
+}
+
+#[test]
+fn c10_entity_delete_force_deletes_one_time() {
+    let dir = TempDir::new().unwrap();
+    add_local(dir.path(), "default", "x");
+
+    // Without --force the command asks for the flag and deletes nothing.
+    let result = finish(local(dir.path()).args(["entity", "delete", "x"]));
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert!(result.stdout.contains("Use --force"), "{}", result.stdout);
+    stdout_of(local(dir.path()).args(["entity", "get", "x"]));
+
+    let result = finish(local(dir.path()).args(["entity", "delete", "x", "--force"]));
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert_eq!(result.stdout, "Deleted entity: x\n");
+
+    let result = finish(local(dir.path()).args(["entity", "delete", "x", "--force"]));
+    assert_not_found(&result, "Entity 'x' not found in project 'default'");
+}
+
+#[test]
+fn c10_relation_delete_on_a_missing_relation_is_not_found() {
+    let dir = TempDir::new().unwrap();
+    add_local(dir.path(), "default", "a");
+    add_local(dir.path(), "default", "b");
+    stdout_of(local(dir.path()).args(["relation", "add", "a", "b", "-t", "knows"]));
+
+    for args in [
+        // A different type, the reverse direction, and entities that do not exist.
+        vec!["relation", "delete", "a", "b", "-t", "owns"],
+        vec!["relation", "delete", "b", "a", "-t", "knows"],
+        vec!["relation", "delete", "a", "nobody", "-t", "knows"],
+        vec!["relation", "delete", "nobody", "b", "-t", "knows"],
+    ] {
+        let result = finish(local(dir.path()).args(&args));
+        let message = format!(
+            "Relation '{} -[{}]-> {}' not found in project 'default'",
+            args[2], args[5], args[3]
+        );
+        assert_not_found(&result, &message);
+        assert!(
+            !result.stdout.contains("Deleted relation"),
+            "{}",
+            result.stdout
+        );
+    }
+
+    let listed = stdout_of(local(dir.path()).args(["relation", "list"]));
+    assert!(listed.contains("a -[knows]-> b"), "{listed}");
+
+    let result = finish(local(dir.path()).args(["relation", "delete", "a", "b", "-t", "knows"]));
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert_eq!(result.stdout, "Deleted relation: a -[knows]-> b\n");
+
+    let result = finish(local(dir.path()).args(["relation", "delete", "a", "b", "-t", "knows"]));
+    assert_not_found(
+        &result,
+        "Relation 'a -[knows]-> b' not found in project 'default'",
+    );
+}
+
+#[test]
+fn c10_remote_delete_of_missing_things_is_not_found() {
+    let dir = TempDir::new().unwrap();
+    let daemon = start_daemon(dir.path(), None);
+    let url = &daemon.url;
+    for name in ["a", "b"] {
+        stdout_of(remote(url).args(["entity", "add", name, "--type", "note"]));
+    }
+    stdout_of(remote(url).args(["relation", "add", "a", "b", "-t", "knows"]));
+
+    let result = finish(remote(url).args(["entity", "delete", "absent", "--force"]));
+    assert_not_found(&result, "Entity 'absent' not found in project 'default'");
+
+    let result = finish(remote(url).args(["relation", "delete", "a", "b", "-t", "owns"]));
+    assert_not_found(
+        &result,
+        "Relation 'a -[owns]-> b' not found in project 'default'",
+    );
+
+    stdout_of(remote(url).args(["relation", "delete", "a", "b", "-t", "knows"]));
+    stdout_of(remote(url).args(["entity", "delete", "a", "--force"]));
+    let listed = stdout_of(remote(url).args(["entity", "list"]));
+    assert!(!listed.contains("  a (note)"), "{listed}");
+}
