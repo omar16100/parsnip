@@ -250,6 +250,7 @@ The CLI is frequently called by scripts and coding agents, which read the exit c
 | Entity, relation or project not found | 1 | The message on stdout, for example `Entity 'x' not found in project 'default'`. No `Error:` line |
 | `entity add` on a name that is in the project | 1 | `Entity 'x' already exists in project 'p'. ...` on stdout |
 | `entity delete` or `project delete` with no `--force` | 1 | `Use --force to confirm deletion ...` on stdout. Nothing is deleted |
+| `project create` of a project that exists | 1 | `Project 'x' already exists` on stdout. Nothing is changed |
 | `search` with no query, no `--tag` and no `--type`; `project use` | 1 | The message on stdout |
 | Other failure (daemon not reachable, token refused, invalid project name) | 1 | `Error: ...` on stderr |
 | Usage error (unknown option, unknown `--mode`, format not supported) | 2 | The message on stderr |
@@ -360,7 +361,7 @@ Every CLI command works remotely, and `config` and `completions` never touch the
 
 - `relation traverse`, `relation find-path` and `search --include-relations` fetch whole projects to the client.
 - A large `import` is sent in several requests, so an interrupted import can leave partial data.
-- From 0.3.0, `entity add`, `entity observe` and `entity update` are one step on a daemon of 0.3.0, so two clients do not lose a change. A client or a daemon older than 0.3.0, and the MCP tools that change an entity (`add_observations`, `add_tags`, `remove_tags`, `delete_observations`), read the entity and save it in separate steps: if two such writers change the same entity at the same moment, the last write wins.
+- From 0.3.0, `entity add`, `entity observe` and `entity update`, and the MCP tools that change an entity, are one step on a daemon of 0.3.0, so two writers do not lose a change. A client older than 0.3.0, and a client of 0.3.0 with a daemon older than 0.3.0, read the entity and save it in two requests: if two such writers change the same entity at the same moment, the last write wins. A client of 0.3.0 prints a note on stderr when the daemon is older.
 - Deleting a project while another client is writing to it can leave that client's new entities under the deleted project.
 
 New projects are created atomically on the daemon, so concurrent clients never split one project name across two ids. See [docs/c4model.md](https://github.com/omar16100/parsnip/blob/main/docs/c4model.md) for the design and [deploy/com.omar.parsnip.plist](https://github.com/omar16100/parsnip/blob/main/deploy/com.omar.parsnip.plist) for an example macOS launchd job.
@@ -418,7 +419,8 @@ From 0.3.0:
 - `--mode` accepts only these four values. A different value is a usage error. In 0.2.0 it gave exact results.
 - `--type` and `--tag` filter in all modes and ignore case. In 0.2.0 they had no effect in `hybrid` and `fulltext`.
 - `fulltext` results are in rank order, best match first. `hybrid` has those hits first, then the exact matches, so it has all that `exact` finds (a part of a word, for example).
-- In `fulltext` and `hybrid` the query text is plain words, not a query language. `"a phrase"`, `field:word`, `AND`, `-word` and parentheses have no special function, and a query with `:`, `(`, `"` or `[` does not give an error. The index reads 2,000 characters and 64 different words of a query at most. In 0.2.0 `fulltext` used the query syntax of tantivy.
+- In `fulltext` and `hybrid` the query text is plain words, not a query language. `"a phrase"`, `field:word`, `AND`, `-word` and parentheses have no special function, and a query with `:`, `(`, `"` or `[` does not give an error. In 0.2.0 `fulltext` used the query syntax of tantivy.
+- Each mode reads 2,000 characters and 64 words of a query at most. The CLI prints a note on stderr when it cuts a query. Whitespace at the two ends of a query is removed, and a query of only whitespace is no query.
 - The query can start with a hyphen, for example `parsnip search "-MP3"`.
 - JSON and CSV output of `search` have the project of each result (`project`).
 - The MCP tool `search_knowledge` keeps `exact` as its default mode.

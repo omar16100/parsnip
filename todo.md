@@ -46,12 +46,22 @@ Review corrections (two code reviews of the 11 commits; plan section "Review cor
 - [x] F10 `storage/save_project` checks the name of a new project (`6d02e4c`)
 - [x] F11 stronger tests; `agent_usability.rs` is three files (`e3afb24`)
 - [x] F12 CHANGELOG, README, llms.txt, site text, c4model, plan
+Second review corrections (plan section "Second review corrections"):
+
+- [x] G1 4 index searches at the same time at most in the daemon (`b31fa2b`)
+- [x] G2 a refusal keeps exit code 1 with a closed pipe (`f919087`)
+- [x] G3 the entity lock covers each entity write of the daemon; the MCP tools use it; note for a daemon with no `storage/v2` (`bfa5dda`)
+- [x] G4 `No changes specified` and `Project 'x' already exists` are JSON with `--format json`; `project create` of a project that exists gives exit code 1 (`55abfad`)
+- [x] G5 query limits in each mode; whitespace-only query is no query (`d25131b`)
+- [x] G6 the stale token test uses a mutation (`348dd11`)
+- [x] G7 CHANGELOG, README, llms.txt, c4model, plan
 - [ ] Not done: push, pull request, release 0.3.0 (set the CHANGELOG date and add the `[0.3.0]` link), install the new binary, restart the daemon
+- [ ] Follow-up: a page number above 0 has no effect in `fulltext`, `hybrid` and `fuzzy`
+- [ ] Follow-up: the SQLite backend has no atomic entity change
+- [ ] Follow-up: a client older than 0.3.0 still reads and then saves through a daemon of 0.3.0
 - [ ] Follow-up: `import --merge` replaces an entity of the same name; `import` ignores `-p`
 - [ ] Follow-up: MCP read tools (`read_graph`, `open_nodes`, `search_knowledge` with `projectId`) still create a project
 - [ ] Follow-up: MCP `search_knowledge` ignores `pageSize` with no `page`
-- [ ] Follow-up: clients older than 0.3.0, and the MCP tools that change an entity, still use read-then-save
-- [ ] Follow-up: `hybrid` and `fulltext` do not apply the page number of a query
 - [ ] Follow-up: decide if `search --unknown-flag` must be a usage error (it is a text query now)
 
 ### Remote client mode (branch `feat/remote-client-mode`)

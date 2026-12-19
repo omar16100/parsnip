@@ -126,17 +126,23 @@ MCP tool:   search_knowledge → fetch entities → run_search_off_thread
 `parsnip_search::run_search_blocking` has the mode switch, so the three callers cannot give
 different results. `run_search` calls it on the current thread (the CLI does one search and
 then stops). `run_search_off_thread` calls it with `tokio::task::spawn_blocking`: the daemon
-must not hold an async thread for the time of an index build. The caller applies the
+must not hold an async thread for the time of an index build. A semaphore lets 4 searches
+in an index mode run at the same time; one more waits for its turn. The caller applies the
 project scope.
+
+The search first applies the limits of `limit_query_text` to the query text, in each mode:
+whitespace at the two ends is removed, a text of only whitespace is no text, and the text
+is cut to 2,000 characters and 64 words. The CLI applies the same function before a
+request and prints a note when it cuts a query.
 
 For `fulltext` and `hybrid`, the search applies the type and tag filters, and returns at
 once when no entity passes them. Then it makes a tantivy index in memory from the filtered
 entities (one writer thread, the minimum memory budget of 15 MB). The query text is plain
 words: the tokenizer of each field splits it, and each word is one optional term query. The
 query parser of tantivy is not used. It read `-m` as "not m", and a text with 1,500
-parentheses used all of the stack of a daemon thread. A query has 2,000 characters and 64
-different words at most. The hits have the key (project id, entity name) and are in rank
-order; hits with an equal score keep the input order.
+parentheses used all of the stack of a daemon thread. An index query has 64 different
+words for each field at most. The hits have the key (project id, entity name) and are in
+rank order; hits with an equal score keep the input order.
 
 - `fulltext`: the ranked hits.
 - `hybrid`: the ranked hits, then each exact match that is not in the list. Thus `hybrid`
@@ -144,7 +150,8 @@ order; hits with an equal score keep the input order.
 - A text with no word has no term; then the exact engine does the search.
 
 The CLI default mode is `hybrid`; `SearchMode::default()` stays `exact` for MCP clients.
-`--limit` sets the page size of the query (1,000 maximum), and each engine stops there.
+`--limit` sets the page size of the query (1,000 maximum), and each engine stops there. A
+page number above 0 has an effect only in the exact engine.
 
 The local and the remote CLI path render through the same function, so their output is identical.
 
@@ -155,17 +162,30 @@ no search/v2  → a search with no --mode uses exact, with one note on stderr
 no storage/v2 → entity changes use get_entity + save_entity, as before 0.3.0
 ```
 
-**Entity change** (`entity add`, `entity observe`, `entity update`)
+**Entity change** (`entity add`, `entity observe`, `entity update`, and the MCP tools)
 ```
-handler → EntityMutation → ctx.storage.mutate_entity
+CLI handler → EntityMutation → ctx.storage.mutate_entity
    local:  default trait method: get_entity → change → save_entity (one process has the database)
    remote: storage/mutate_entity → StorageDispatcher (entity_mutation_lock) → the same default method
+MCP tool (add_observations, delete_observations, add_tags, remove_tags, create_entities)
+   → StorageDispatcher::mutate_entity (the same lock)
+MCP tool delete_entities → StorageDispatcher::delete_entity (the same lock)
 ```
 One request carries the full change, so the read and the save are one step under a lock of
 the daemon. As two requests from a client, two clients lost a change (20 parallel
-`entity observe` kept 4 observations). `storage/get_entity` and `storage/save_entity` do not
-change and do not take the lock: older clients and the MCP tools that change an entity can
-still lose a change.
+`entity observe` kept 4 observations).
+
+The lock covers each write of an entity in the daemon: `storage/mutate_entity`,
+`storage/save_entity`, `storage/delete_entity`, `storage/save_entities_batch`,
+`storage/save_graph` and `storage/delete_project`. Without that, a delete went between the
+read and the save of a mutation, and the entity was there again after the delete. No method
+that holds the lock calls a method that takes it. An MCP tool that changes an entity goes
+through the dispatcher and does not do its own read and save.
+
+What the lock cannot do: a client older than 0.3.0 reads with `storage/get_entity` and
+saves with `storage/save_entity` in two requests. Each request is under the lock, but a
+change between the two is lost. The SQLite backend in local mode can have two processes on
+one file; their entity changes are not one step.
 
 **Client token** (remote CLI command and MCP stdio proxy)
 ```
@@ -214,8 +234,10 @@ a loopback URL, so the token does not go to an `HTTP_PROXY`. The server role
 - **Exit codes and output.** A handler that printed a "not found", "already exists" or
   "use --force" message returns `SilentExit(1)`. `main` changes it into the exit code and
   prints no `Error:` line. These messages are on stdout, because agents frequently hide
-  stderr. Notes that are not the result (`Project 'x' does not exist.`, `Tag 'T' not found
-  on entity`) are on stderr, so the JSON on stdout stays JSON.
+  stderr. A refusal is one write through the refusal helper, and the helper ignores a write
+  error, so the exit code is the same with a reader and with a closed pipe. Notes that are
+  not the result (`Project 'x' does not exist.`, `Tag 'T' not found on entity`) are on
+  stderr, so the JSON on stdout stays JSON.
 - **Closed pipes.** The CLI crate has no `println!` and no `eprintln!`: the two panic on a
   closed pipe, and the release profile has `panic = "abort"`. `outln!` returns the write
   error. A stdout write that fails with a broken pipe gets the marker `StdoutClosed`, and
@@ -264,3 +286,4 @@ a loopback URL, so the token does not go to an `HTTP_PROXY`. The server role
 | 27 Sep 2026 | MCP tool surface, MCP proxies, `project create` and `import` resolve projects through the same atomic path as the storage RPC; `save_project` cannot rebind a name. Constant-time token check, hidden in help, empty token refused, no-token warning and loopback `Host` guard; bind host resolved and vetted before storage opens; no client redirects. Pagination clamped for network input; multi-project search scope honoured; `search/query` not broadcast. Format checked before mutations. SQLite project creation atomic across processes. Logs to stderr (no ANSI codes when not a terminal); `--local` overrides an exported `PARSNIP_SERVER`. MSRV 1.85. |
 | 20 Dec 2026 | Agent CLI defects (0.3.0): one search function (`run_search`) for the CLI, `search/query` and `search_knowledge`, with one type and tag filter; CLI default mode `hybrid`. Read commands do not create a project. Project name check where a project is made (CLI and dispatcher). Client token file sources and one retry after HTTP 401 on loopback. Exit code 1 for "not found" through `SilentExit`; a closed stdout pipe gives exit code 0. |
 | 20 Dec 2026 | Review corrections (0.3.0): the query text is plain words (no query parser); `hybrid` is the index hits and then the exact matches; the daemon runs a search on a blocking thread. New RPC method `storage/mutate_entity` under a dispatcher lock, and `StorageBackend::mutate_entity`. Capabilities `search/v2` and `storage/v2`, with the client rules for an older daemon. The token file is only for a loopback URL, and a loopback daemon is reached with no proxy. The marker `StdoutClosed` for a closed pipe; no `println!` and no `eprintln!` in the CLI crate. `storage/save_project` checks the name of a new project. |
+| 20 Dec 2026 | Second review corrections (0.3.0): a semaphore of 4 for index searches in the daemon; the entity lock covers each entity write of the dispatcher, and the MCP tools change an entity through the dispatcher; the query limits (`limit_query_text`) apply in each mode and in each caller; a refusal is one write, so its exit code does not depend on the pipe. |

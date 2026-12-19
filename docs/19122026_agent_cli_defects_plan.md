@@ -1,6 +1,6 @@
 # Plan: CLI defects found in agent use (19 December 2026)
 
-Status: C1 to C11 and the review corrections F1 to F12 are done on branch `fix/agent-cli-defects` (23 local commits, 19 and 20 December 2026). The branch is not pushed. There is no pull request and no release.
+Status: C1 to C11, the review corrections F1 to F12 and the second review corrections G1 to G7 are done on branch `fix/agent-cli-defects` (30 local commits, 19 and 20 December 2026). The branch is not pushed. There is no pull request and no release.
 
 ## Context
 
@@ -119,10 +119,43 @@ Decisions in the corrections:
 - F9: `storage/v2` is in `/health` from the F9 commit, not from the F6 commit, because the
   method did not exist before.
 
+## Second review corrections
+
+Two reviews of the commits F1 to F12 confirmed: no deadlock, the token retry applies a
+change one time, no file token goes to a host that is not loopback, and 50 parallel
+observes keep all observations. They found the items below. Each row is one commit.
+
+| # | Correction | State |
+|---|------------|-------|
+| G1 | A semaphore of 4 permits for the off-thread searches in an index mode. A search that waits does not fail | done, `b31fa2b` |
+| G2 | `project delete` with no `--force` writes its two lines as one refusal, so its exit code is 1 also with a closed pipe. Each refusal path has a test with a reader and with no reader | done, `f919087` |
+| G3 | The entity lock is taken in `storage/delete_entity`, `storage/save_entity`, `storage/save_entities_batch`, `storage/save_graph` and `storage/delete_project`. The MCP tools that change an entity use `mutate_entity` (or the delete) through the dispatcher, under the same lock. One note on stderr for an entity change through a daemon with no `storage/v2` | done, `bfa5dda` |
+| G4 | `No changes specified` and `Project 'x' already exists` go through the view layer (JSON with `--format json`). `project create` of a project that exists gives exit code 1 | done, `55abfad` |
+| G5 | `limit_query_text`: trim, "only whitespace is no text", 2,000 characters, 64 words. It applies in each mode, in the RPC and in the MCP tool. The CLI prints one note for a cut. One lower-case query and one fuzzy pattern for a search | done, `d25131b` |
+| G6 | The stale token test uses a mutation that adds an observation, and asserts that it is there one time | done, `348dd11` |
+| G7 | CHANGELOG, README, `docs/llms.txt`, `docs/c4model.md`, this plan and `todo.md` | done, the commit that has this line |
+
+Decisions in the second corrections:
+
+- G1: only the index modes (`fulltext`, `hybrid`) take a permit. The exact and the fuzzy
+  mode make no index.
+- G3: `storage/delete_project` also takes the entity lock, because it deletes entities.
+- G3: `EntityMutation` has the new field `remove_observations` for the MCP tool
+  `delete_observations`. The field is not in a request when it is empty.
+- G3: the MCP tools count the requested items in their answer, as before. A tool call
+  that changes nothing does not save the entity.
+- G3: the note for a daemon with no `storage/v2` is in the CLI (stderr, one for each
+  process). The stdio proxy logs one warning at its start.
+- G5: the trim applies in each mode, also in `exact`. A query with a space at its start
+  no longer looks for that space.
+- G5: the heading of a search result shows the query text after the limits.
+- G5: the test of F2 changed. Its query has 3,006 characters, so the CLI prints the note
+  about the cut. The test sends the full text to the daemon in a direct request.
+
 ## Verification results (20 December 2026)
 
 - Tests (`cargo test --workspace --all-features`): 121 pass on `origin/main`, 245 pass
-  after C11, 316 pass after F11. No failure and no ignored test.
+  after C11, 316 pass after F11, 343 pass after G6. No failure and no ignored test.
 - A release build (`panic = "abort"`) was made in the worktree after F11 and run on a
   temporary database and a temporary daemon:
   - `entity get nosuch | true` gives exit code 1.
@@ -136,6 +169,15 @@ Decisions in the corrections:
     answers the subsequent request.
   - 20 parallel `entity observe` give 20 observations; 10 parallel `entity add` of one
     name give one `Created entity` and nine "already exists".
+- The release binary was built again after G6 (G7 changes only documents) and run on a
+  temporary database of 6,301 entities and a temporary daemon:
+  - `project delete pp | true` gives exit code 1.
+  - `-f json project create pp` for a project that exists prints JSON and gives exit
+    code 1; `-f json entity update a --remove-tag absent` prints JSON.
+  - `search " propcash "` finds `propcashflow_note`; `search "   "` gives exit code 1.
+  - `--mode fuzzy` with 300 words took 0.07 s, and with a query of 840 kB 0.08 s.
+  - 40 parallel `hybrid` searches all gave exit code 0 and the same output.
+  - 20 `entity observe` in parallel with 20 MCP `add_observations` kept 40 observations.
 - Not tested: a daemon on a host that is not loopback (the tests use a fake daemon as the
   HTTP proxy for a TEST-NET address), Linux, Windows, and the SQLite backend with the new
   integration tests. A real daemon of 0.2.0 was not run: the tests for an older daemon use
@@ -144,21 +186,26 @@ Decisions in the corrections:
 
 ## Open items
 
+- A page number above 0 has no effect in `fulltext`, `hybrid` and `fuzzy`: the result is
+  the first page. Only the MCP tool `search_knowledge` has a page number.
+- The SQLite backend has no atomic entity change: two processes can open one SQLite file,
+  and an entity change in local mode is a read and then a save in the process.
+- A client older than 0.3.0 that writes through a daemon of 0.3.0 still reads and then
+  saves in two requests. A parallel change can be lost.
+- A query is cut at 64 words; for the full-text index at 64 different words for each
+  field.
 - `import --merge` replaces an entity of the same name, and `import` ignores `-p` (it
   uses `--target-project` or the project names of the file).
 - The MCP read tools (`read_graph`, `open_nodes`, `search_knowledge` with `projectId`) still
   resolve a project with get-or-create, so they create a project with a valid name.
 - The MCP tool `search_knowledge` ignores `pageSize` when there is no `page`.
-- Clients older than 0.3.0 still use read-then-save for an entity change. The MCP tools
-  `add_observations`, `add_tags`, `remove_tags` and `delete_observations` do the same.
-  `storage/get_entity` and `storage/save_entity` do not take the mutation lock.
-- `hybrid` and `fulltext` do not apply the page number of a query: the result is the
-  first page.
 - `search --bogus-flag` is a search for the text `--bogus-flag` (a result of
   `allow_hyphen_values`), not a usage error.
 - For a daemon that is not on a loopback address, the HTTP client still reads the proxy
   variables of the environment. The token of `--auth-token` or `PARSNIP_AUTH_TOKEN` then
   goes through that proxy, as in 0.2.0.
+- The entity lock is one lock for all entities of a daemon. It was not measured under
+  load.
 - The CHANGELOG has no link definition and no date for `[0.3.0]`.
 
 ## Status
@@ -172,3 +219,7 @@ Decisions in the corrections:
 - 20 December 2026: review corrections F1 to F12 done, one commit for each row. Each
   commit passed the three gate commands. After F12,
   `cargo check -p parsnip-cli --no-default-features` passes.
+- 20 December 2026: second review corrections G1 to G7 done, one commit for each row.
+  Each commit passed the three gate commands. After G7,
+  `cargo check -p parsnip-cli --no-default-features` passes and
+  `cargo build --release -p parsnip-cli` succeeds.

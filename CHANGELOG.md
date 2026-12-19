@@ -13,7 +13,8 @@ share one version.
 
 This version changes the results of the CLI for programs that read its exit code and its
 output: scripts and coding agents. An audit of the `parsnip` calls that coding agents make
-found the defects (C1 to C11), and two code reviews of the changes found more (F1 to F10).
+found the defects (C1 to C11), and code reviews of the changes found more (F1 to F10 and
+G1 to G6).
 The plan is in `docs/19122026_agent_cli_defects_plan.md`.
 
 Behaviour changes. Read these before you upgrade a script or the instructions of an agent:
@@ -30,13 +31,18 @@ Behaviour changes. Read these before you upgrade a script or the instructions of
   delete nothing, as before.
 - `project use NAME` has no effect, says so and gives exit code 1. It printed
   `Default project set to`, and no command read that value. Give `-p NAME` on each command.
+- `project create NAME` for a project that exists gives exit code 1 (it was 0). Nothing is
+  created or changed, as before.
 - Search default. `search` uses `--mode hybrid` when there is no `--mode` (it was `exact`).
   `hybrid` gives the full-text hits in rank order, then each exact match that is not in
   that list. Against a daemon that is older than 0.3.0 the default stays `exact`.
 - Search text. In `hybrid` and `fulltext` the query text is plain words. It is not a query
   language: `"a phrase"`, `field:word`, `AND`, `-word` and parentheses have no special
   function. In 0.2.0 `fulltext` used the query syntax of tantivy.
-- `search` with no query, no `--tag` and no `--type` gives exit code 1 (it was 0).
+- `search` with no query, no `--tag` and no `--type` gives exit code 1 (it was 0). A query
+  of only whitespace is no query.
+- Search limits. Each mode reads 2,000 characters and 64 words of a query at most, and
+  whitespace at the two ends of a query is not a part of it.
 - Read commands on a project that does not exist. They do not create the project. `search`,
   `entity list` and `relation list` print their empty result, print
   `Project 'x' does not exist.` on stderr and give exit code 0. The other commands give the
@@ -80,16 +86,24 @@ Behaviour changes. Read these before you upgrade a script or the instructions of
   change (F9).
 - `/health` has two new capabilities: `search/v2` (the search of this version) and
   `storage/v2` (the method `storage/mutate_entity`) (F6, F9).
+- A client that changes an entity through a daemon with no `storage/v2` prints one note
+  on stderr: the change is a read and then a save in two requests, and a parallel change
+  of the same entity can be lost. The stdio proxy logs one warning at its start (G3).
+- A long query is cut to the limits, and the CLI prints one note on stderr when it cuts
+  a query (G5).
 - Library API. `parsnip-search`: `run_search`, `run_search_blocking`,
-  `run_search_off_thread`, `matches_type_and_tags`, `ExactSearchEngine::matches`,
-  `search_blocking` on the exact and the fuzzy engine, `FullTextSearchEngine::index_all`,
-  `FullTextSearchEngine::query_ranked`, `FullTextOutcome`, `MAX_QUERY_CHARS`,
-  `MAX_QUERY_TERMS` and `IN_MEMORY_WRITER_BUDGET_BYTES`. `parsnip-storage`:
-  `StorageBackend::mutate_entity` (with a default implementation), `EntityMutation`,
-  `EntityCreate`, `EntityMutationOutcome`, `RemoteStorage::connect_with_options`,
-  `connect_with_fallback`, `has_capability` and `with_transport_and_capabilities`,
-  `ConnectOptions`, `HttpTransport::with_fallback_token` and
-  `with_rejected_token_note`, and `remote::client::is_loopback_url`. `parsnip-core`:
+  `run_search_off_thread`, `MAX_PARALLEL_INDEX_SEARCHES`, `peak_parallel_index_searches`,
+  `limit_query_text`, `LimitedQuery`, `matches_type_and_tags`, `ExactMatcher`,
+  `ExactSearchEngine::matches`, `search_blocking` on the exact and the fuzzy engine,
+  `FullTextSearchEngine::index_all`, `FullTextSearchEngine::query_ranked`,
+  `FullTextOutcome`, `MAX_QUERY_CHARS`, `MAX_QUERY_TERMS` and
+  `IN_MEMORY_WRITER_BUDGET_BYTES`. `parsnip-storage`: `StorageBackend::mutate_entity`
+  (with a default implementation), `EntityMutation`, `EntityCreate`,
+  `EntityMutationOutcome`, `StorageDispatcher::mutate_entity` and `delete_entity`,
+  `RemoteStorage::connect_with_options`, `connect_with_fallback`, `has_capability` and
+  `with_transport_and_capabilities`, `ConnectOptions`,
+  `HttpTransport::with_fallback_token` and `with_rejected_token_note`, and
+  `remote::client::is_loopback_url`. `parsnip-core`: `Entity::remove_observation`,
   `ValidationError::EmptyProjectName` and `ValidationError::ProjectNameWhitespace`.
 
 ### Changed
@@ -111,9 +125,18 @@ Behaviour changes. Read these before you upgrade a script or the instructions of
   the full-text search, and its results had the order of the storage (C4, F3).
 - In `hybrid` and `fulltext` the query text is plain words. The tokenizer of the index
   splits the text, and each word is one optional term. The query syntax of tantivy is not
-  read: `-m` is the word `m` and not "not m", and `name:alice` is two words. The index
-  reads 2,000 characters and 64 different words of a query at most. A text with no word
-  uses the exact engine (C4, F2).
+  read: `-m` is the word `m` and not "not m", and `name:alice` is two words. A text with
+  no word uses the exact engine (C4, F2).
+- Query limits in each mode (`exact`, `fuzzy`, `fulltext`, `hybrid`), and in the
+  `search/query` RPC and the MCP tool `search_knowledge`: whitespace at the two ends of the
+  query text is removed, and the text is cut to 2,000 characters and 64 words. For the
+  full-text index the limit is 64 different words for each field. The fuzzy mode read all
+  of a long query before: 8.5 s for 300 words on 6,300 entities (F2, G5).
+- A query of only whitespace is no query: with no `--tag` and no `--type` the CLI gives
+  the "no query" message and exit code 1. `search " propcash "` finds
+  `propcashflow_note` (G5).
+- The daemon makes 4 indexes at the same time at most. One more `hybrid` or `fulltext`
+  search waits for its turn (G1).
 - The CLI, the daemon RPC `search/query` and the MCP tool `search_knowledge` call one
   function of `parsnip-search`, so they give the same results (C4).
 - The type filter and the tag filter ignore case in all search modes. In `fuzzy` they were
@@ -139,6 +162,15 @@ Behaviour changes. Read these before you upgrade a script or the instructions of
 - `entity add`, `entity observe` and `entity update` change the entity with one storage
   call (`mutate_entity`). Through a daemon of 0.3.0 that is one request, and the daemon
   does the read and the save under a lock. Their output does not change (F9).
+- The daemon takes that lock for each write of an entity: `storage/mutate_entity`,
+  `storage/save_entity`, `storage/delete_entity`, `storage/save_entities_batch`,
+  `storage/save_graph` and `storage/delete_project`. The MCP tools `add_observations`,
+  `delete_observations`, `add_tags`, `remove_tags`, `delete_entities` and `create_entities`
+  change an entity under the same lock. `create_entities` still replaces an entity that
+  has the same name (G3).
+- `project create NAME` for a project that exists is a refusal with exit code 1. Its
+  message, and the message `No changes specified` of `entity update`, are JSON with
+  `--format json` (G4).
 - `entity delete` and `project delete` with no `--force` keep their message and give exit
   code 1 (F7).
 - `project use NAME` writes no config file. It prints that it has no effect in this
@@ -197,22 +229,35 @@ Behaviour changes. Read these before you upgrade a script or the instructions of
 - Two clients of one daemon that changed one entity at the same time lost a change: the
   CLI read the entity and saved it in two requests. With a daemon and a client of 0.3.0,
   `entity add`, `entity observe` and `entity update` are one step on the daemon (F9).
+- A delete of an entity in parallel with a change of it: the entity was there again after
+  the delete. A change of an entity through an MCP tool in parallel with a change through
+  the CLI lost one of the two (G3).
+- A refusal gave exit code 0 when the reader of stdout closed the pipe:
+  `parsnip project delete pp | true`. The exit code of a refusal is 1 with a reader and
+  with no reader (G2).
+- 30 parallel `hybrid` searches of a daemon started 30 index builds at the same time
+  (G1).
 - `cargo check -p parsnip-cli --no-default-features` did not compile (no storage feature).
   Such a build compiles now, and a command that needs the local database gives an error
   that names the `redb` and `sqlite` features.
 
 ### Known limitations
 
-- A client older than 0.3.0, and the MCP tools `add_observations`, `add_tags`,
-  `remove_tags` and `delete_observations`, read an entity and save it in separate steps.
-  Two such writers at the same moment can lose a change.
+- A client older than 0.3.0 that writes through a daemon of 0.3.0 still reads an entity and
+  then saves it in two requests. A change by a different client between the two can be
+  lost. A client of 0.3.0 with a daemon older than 0.3.0 does the same, and prints a note.
+- The SQLite backend can be opened by more than one process. An entity change in local
+  mode is a read and then a save in the process, so two processes on one SQLite file can
+  lose a change. Use a daemon for parallel writers.
+- A page number above 0 has no effect in `fulltext`, `hybrid` and `fuzzy`: the result is
+  the first page. Only the MCP tool `search_knowledge` has a page number.
+- A query is cut at 64 words. For the full-text index that is 64 different words for each
+  field.
 - `import --merge` replaces an entity that has the same name, and `import` ignores `-p`
   (use `--target-project`).
 - The MCP read tools (`read_graph`, `open_nodes`, `search_knowledge` with `projectId`)
   create a project that does not exist.
 - The MCP tool `search_knowledge` ignores `pageSize` when there is no `page`.
-- In `hybrid` and `fulltext`, the page number of a search is not applied: the result is
-  the first page.
 
 ## [0.2.0] - 2026-09-27
 
