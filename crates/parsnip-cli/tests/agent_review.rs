@@ -1231,3 +1231,75 @@ fn f10_daemon_refuses_save_project_for_a_new_project_with_an_invalid_name() {
     assert!(projects.contains("by rpc"), "{projects}");
     assert!(projects.contains("by_cli - text"), "{projects}");
 }
+
+// ── G1: a limit for parallel index builds ──────────────────────────────────────
+
+/// Import `count` entities with the observation `text` into the default project.
+fn import_bulk(dir: &Path, count: usize, text: &str) {
+    let entities: Vec<serde_json::Value> = (0..count)
+        .map(|i| {
+            serde_json::json!({
+                "name": format!("bulk_{i:04}"),
+                "entityType": "note",
+                "observations": [format!("{text} number {i}")],
+            })
+        })
+        .collect();
+    let file = dir.join("bulk-import.json");
+    std::fs::write(
+        &file,
+        serde_json::json!({
+            "version": "1.0",
+            "projects": [{"name": "default", "entities": entities, "relations": []}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    stdout_of(local(dir).arg("import").arg(&file));
+}
+
+/// The daemon makes 4 indexes at the same time at most. A search that waits for its turn
+/// gives its result; it does not fail.
+#[test]
+fn g1_forty_parallel_searches_all_give_the_correct_result() {
+    let dir = TempDir::new().unwrap();
+    import_bulk(dir.path(), 600, "kernel notes about scheduling");
+    add_note(
+        dir.path(),
+        "target_note",
+        "the only text with the word zebra",
+    );
+    let daemon = start_daemon(dir.path(), None);
+
+    let expected_zebra = "Search results for 'zebra' in default (1 found):\n  target_note (note)\n";
+    let single_kernel = stdout_of(remote(&daemon.url).args(["search", "kernel", "--limit", "5"]));
+    assert_eq!(found_count(&single_kernel), 5);
+
+    let commands = (0..40)
+        .map(|i| {
+            let (query, mode) = match i % 4 {
+                0 => ("zebra", "hybrid"),
+                1 => ("zebra", "fulltext"),
+                2 => ("kernel", "hybrid"),
+                _ => ("kernel", "fulltext"),
+            };
+            ["search", query, "--mode", mode, "--limit", "5"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .collect();
+    for (i, result) in run_in_parallel(&daemon.url, commands).iter().enumerate() {
+        assert_exit(result, 0);
+        assert_eq!(result.stderr, "", "search {i}");
+        if i % 4 < 2 {
+            assert_eq!(result.stdout, expected_zebra, "search {i}");
+        } else {
+            assert_eq!(result.stdout, single_kernel, "search {i}");
+        }
+    }
+
+    // The daemon answers after the load.
+    let listed = stdout_of(remote(&daemon.url).args(["entity", "list", "--limit", "1"]));
+    assert!(listed.contains("1 found"), "{listed}");
+}

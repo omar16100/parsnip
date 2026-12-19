@@ -9,6 +9,8 @@
 //! - [`run_search_off_thread`] calls it on the blocking thread pool of tokio. The daemon
 //!   uses it: an index build on an async thread stops the other requests for that time.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use parsnip_core::{Entity, SearchMode, SearchQuery};
 
 use crate::error::SearchResult;
@@ -37,13 +39,66 @@ pub async fn run_search(query: &SearchQuery, entities: &[Entity]) -> SearchResul
 ///
 /// A server must use this function. The search has no await point: on an async thread it
 /// holds that thread until the index is made and the query is done.
+///
+/// At most [`MAX_PARALLEL_INDEX_SEARCHES`] searches in an index mode (`fulltext`,
+/// `hybrid`) run at the same time in one process. One more such search waits for its
+/// turn; it does not fail. Without the limit, 30 parallel requests of a daemon started 30
+/// index builds, each with a writer thread and a memory budget.
 pub async fn run_search_off_thread(
     query: SearchQuery,
     entities: Vec<Entity>,
 ) -> SearchResult<Vec<Entity>> {
-    tokio::task::spawn_blocking(move || run_search_blocking(&query, &entities))
-        .await
-        .map_err(|e| crate::error::SearchError::Internal(format!("search task failed: {e}")))?
+    let makes_index = matches!(query.mode, SearchMode::FullText | SearchMode::Hybrid);
+    let _permit = if makes_index {
+        let permit = INDEX_SEARCH_PERMITS.acquire().await.map_err(|e| {
+            crate::error::SearchError::Internal(format!("search limit failed: {e}"))
+        })?;
+        Some(permit)
+    } else {
+        None
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let _count = makes_index.then(ParallelCount::start);
+        run_search_blocking(&query, &entities)
+    })
+    .await
+    .map_err(|e| crate::error::SearchError::Internal(format!("search task failed: {e}")))?
+}
+
+/// The largest number of off-thread searches in an index mode that run at the same time.
+/// Each one makes an index: one writer thread and a memory budget of 15 MB.
+pub const MAX_PARALLEL_INDEX_SEARCHES: usize = 4;
+
+/// One permit for each off-thread index search that runs.
+static INDEX_SEARCH_PERMITS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_PARALLEL_INDEX_SEARCHES);
+
+/// The number of off-thread index searches that run now, and the largest number so far.
+static RUNNING_OFF_THREAD: AtomicUsize = AtomicUsize::new(0);
+static PEAK_OFF_THREAD: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts one off-thread index search from its start to its end.
+struct ParallelCount;
+
+impl ParallelCount {
+    fn start() -> Self {
+        let running = RUNNING_OFF_THREAD.fetch_add(1, Ordering::SeqCst) + 1;
+        PEAK_OFF_THREAD.fetch_max(running, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for ParallelCount {
+    fn drop(&mut self) {
+        RUNNING_OFF_THREAD.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The largest number of off-thread index searches that ran at the same time in this
+/// process. It is never more than [`MAX_PARALLEL_INDEX_SEARCHES`].
+pub fn peak_parallel_index_searches() -> usize {
+    PEAK_OFF_THREAD.load(Ordering::SeqCst)
 }
 
 /// The search of [`run_search`], with no async part. See there for the modes.
@@ -528,6 +583,51 @@ mod tests {
             let results = run_search(&by_type, &entities).await.unwrap();
             assert_eq!(results.len(), 7, "mode {mode:?}, no text");
         }
+    }
+
+    /// 30 parallel searches of the daemon started 30 index builds: 30 writer threads and
+    /// 30 memory budgets at the same time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn off_thread_searches_have_a_limit_and_each_one_ends() {
+        let p = ProjectId::new();
+        let entities: Vec<Entity> = (0..1500)
+            .map(|i| {
+                entity(
+                    &p,
+                    &format!("item_{i:04}"),
+                    "note",
+                    &["kernel notes about scheduling and memory"],
+                )
+            })
+            .collect();
+
+        let mut handles = Vec::new();
+        for i in 0..30 {
+            let mode = INDEX_MODES[i % 2];
+            let query = SearchQuery::new("kernel")
+                .with_mode(mode)
+                .with_pagination(0, 10);
+            handles.push(tokio::spawn(run_search_off_thread(query, entities.clone())));
+        }
+        for handle in handles {
+            // A search that waits for its turn does not fail.
+            let results = handle.await.unwrap().unwrap();
+            assert_eq!(results.len(), 10);
+        }
+
+        // The modes with no index have no limit and no wait.
+        let exact = SearchQuery::new("kernel").with_pagination(0, 10);
+        let results = run_search_off_thread(exact, entities.clone())
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 10);
+
+        assert!(
+            peak_parallel_index_searches() <= MAX_PARALLEL_INDEX_SEARCHES,
+            "{} searches ran at the same time, the limit is {}",
+            peak_parallel_index_searches(),
+            MAX_PARALLEL_INDEX_SEARCHES
+        );
     }
 
     /// The number of in-memory indexes that this test thread made.
