@@ -11,7 +11,10 @@ use parsnip_search::{ExactSearchEngine, FuzzySearchEngine, SearchEngine};
 
 #[derive(Args)]
 pub struct SearchArgs {
-    /// Search query
+    /// Search query. The text can start with a hyphen.
+    // allow_hyphen_values: a query such as "-MP3" is text. A known flag (for example
+    // --tag) is still a flag.
+    #[arg(allow_hyphen_values = true)]
     pub query: Option<String>,
 
     /// Search all projects

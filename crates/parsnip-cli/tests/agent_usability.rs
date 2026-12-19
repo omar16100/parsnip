@@ -216,3 +216,128 @@ fn c1_remote_not_found_exits_1_with_the_project_hint() {
     let result = finish(remote(url).args(["project", "stats", "nope"]));
     assert_not_found(&result, "Project 'nope' not found");
 }
+
+// ── C2: text that starts with a hyphen ─────────────────────────────────────────
+
+/// `--format json` output of a command that must succeed.
+fn json_of(cmd: &mut std::process::Command) -> serde_json::Value {
+    let out = stdout_of(cmd);
+    serde_json::from_str(&out).unwrap_or_else(|e| panic!("not JSON ({e}): {out}"))
+}
+
+/// The observation texts of an entity in the default project.
+fn observations(dir: &Path, name: &str) -> Vec<String> {
+    let detail = json_of(local(dir).args(["--format", "json", "entity", "get", name]));
+    detail["observations"]
+        .as_array()
+        .expect("observations array")
+        .iter()
+        .map(|o| o["content"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn c2_entity_add_takes_observations_that_start_with_a_hyphen() {
+    let dir = TempDir::new().unwrap();
+
+    let result = finish(local(dir.path()).args([
+        "entity",
+        "add",
+        "--type",
+        "t",
+        "-o",
+        "--seat 12A is taken",
+        "-o",
+        "-MP3 CR rows",
+        "--tag",
+        "x",
+        "name",
+    ]));
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+
+    assert_eq!(
+        observations(dir.path(), "name"),
+        ["--seat 12A is taken", "-MP3 CR rows"]
+    );
+    let detail = json_of(local(dir.path()).args(["--format", "json", "entity", "get", "name"]));
+    assert_eq!(detail["tags"], serde_json::json!(["x"]));
+    assert_eq!(detail["entityType"], "t");
+}
+
+#[test]
+fn c2_entity_observe_takes_content_that_starts_with_a_hyphen() {
+    let dir = TempDir::new().unwrap();
+    add_local(dir.path(), "default", "name");
+
+    let result = finish(local(dir.path()).args([
+        "entity",
+        "observe",
+        "name",
+        "--continue is not sufficient",
+    ]));
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert_eq!(
+        observations(dir.path(), "name"),
+        ["--continue is not sufficient"]
+    );
+
+    // A global flag after the content is still a flag.
+    let result = finish(local(dir.path()).args([
+        "entity",
+        "observe",
+        "name",
+        "-x is a short flag of a tool",
+        "--format",
+        "json",
+    ]));
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert!(
+        result.stdout.trim_start().starts_with('{'),
+        "{}",
+        result.stdout
+    );
+}
+
+#[test]
+fn c2_entity_update_takes_an_observation_that_starts_with_a_hyphen() {
+    let dir = TempDir::new().unwrap();
+    add_local(dir.path(), "default", "name");
+
+    let result = finish(local(dir.path()).args([
+        "entity",
+        "update",
+        "name",
+        "--add-obs",
+        "--dry-run changes nothing",
+        "--add-tag",
+        "cli",
+    ]));
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert_eq!(
+        observations(dir.path(), "name"),
+        ["--dry-run changes nothing"]
+    );
+}
+
+#[test]
+fn c2_search_takes_a_query_that_starts_with_a_hyphen() {
+    let dir = TempDir::new().unwrap();
+    stdout_of(local(dir.path()).args([
+        "entity",
+        "add",
+        "audio",
+        "--type",
+        "note",
+        "-o",
+        "-MP3 CR rows",
+    ]));
+
+    let result = finish(local(dir.path()).args(["search", "-MP3", "--mode", "exact"]));
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert!(
+        !result.stderr.contains("unexpected argument"),
+        "{}",
+        result.stderr
+    );
+    assert!(result.stdout.contains("audio"), "{}", result.stdout);
+}

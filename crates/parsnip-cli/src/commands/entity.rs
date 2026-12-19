@@ -24,8 +24,10 @@ pub enum EntityCommands {
         /// Entity type
         #[arg(short = 't', long)]
         r#type: String,
-        /// Observations about the entity
-        #[arg(short, long)]
+        /// Observations about the entity. The text can start with a hyphen.
+        // allow_hyphen_values: an observation such as "--seat 12A is taken" is text, not
+        // a flag. It applies to the one value after each -o.
+        #[arg(short, long, allow_hyphen_values = true)]
         obs: Vec<String>,
         /// Tags for the entity
         #[arg(long)]
@@ -61,15 +63,16 @@ pub enum EntityCommands {
     Observe {
         /// Entity name
         name: String,
-        /// Observation content
+        /// Observation content. The text can start with a hyphen.
+        #[arg(allow_hyphen_values = true)]
         content: String,
     },
     /// Update an existing entity
     Update {
         /// Entity name
         name: String,
-        /// Add observations
-        #[arg(long = "add-obs")]
+        /// Add observations. The text can start with a hyphen.
+        #[arg(long = "add-obs", allow_hyphen_values = true)]
         add_obs: Vec<String>,
         /// Add tags
         #[arg(long = "add-tag")]
