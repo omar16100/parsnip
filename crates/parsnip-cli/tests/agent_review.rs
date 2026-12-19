@@ -1303,3 +1303,54 @@ fn g1_forty_parallel_searches_all_give_the_correct_result() {
     let listed = stdout_of(remote(&daemon.url).args(["entity", "list", "--limit", "1"]));
     assert!(listed.contains("1 found"), "{listed}");
 }
+
+// ── G2: a refusal into a closed pipe ───────────────────────────────────────────
+
+/// `parsnip project delete pp | true` gave exit code 0: the first line of the message was
+/// a write that returned the closed-pipe result before the refusal. The exit code of a
+/// refusal must be the same with a reader and with no reader.
+#[test]
+fn g2_refusals_keep_exit_code_1_when_stdout_is_closed() {
+    let dir = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    stdout_of(local(dir.path()).args(["-p", "pp", "entity", "add", "x", "--type", "note"]));
+
+    for args in [
+        vec!["project", "delete", "pp"],
+        vec!["-p", "pp", "entity", "delete", "x"],
+        vec!["project", "use", "pp"],
+        vec!["search"],
+        vec!["-p", "pp", "search", "--limit", "3"],
+    ] {
+        let mut with_reader = local(dir.path());
+        with_reader.env("XDG_CONFIG_HOME", home.path()).args(&args);
+        let open = finish(&mut with_reader);
+        assert_eq!(
+            open.code,
+            Some(1),
+            "{args:?} with a reader: {}",
+            open.stdout
+        );
+        assert!(
+            !open.stdout.is_empty(),
+            "{args:?}: the refusal has a message"
+        );
+
+        let mut no_reader = local(dir.path());
+        no_reader
+            .env("XDG_CONFIG_HOME", home.path())
+            .args(&args)
+            .stdout(closed_pipe());
+        let closed = finish(&mut no_reader);
+        assert_eq!(
+            closed.code,
+            Some(1),
+            "{args:?} with no reader: {}",
+            closed.stderr
+        );
+        assert_eq!(closed.stderr, "", "{args:?}");
+    }
+
+    // Nothing was deleted.
+    stdout_of(local(dir.path()).args(["-p", "pp", "entity", "get", "x"]));
+}

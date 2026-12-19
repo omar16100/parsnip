@@ -127,15 +127,14 @@ pub async fn run(args: &ProjectArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Res
             let entity_count = ctx.storage.get_all_entities(&project.id).await?.len();
             let relation_count = ctx.storage.get_all_relations(&project.id).await?.len();
 
-            // Nothing is deleted with no --force, so the exit code is 1.
+            // Nothing is deleted with no --force, so the exit code is 1. The two lines are
+            // one refusal: as two writes, a reader that closed the pipe ended the command
+            // with exit code 0 at the first line.
             if !force {
-                outln!(
-                    "Project '{}' has {} entities and {} relations",
-                    name,
-                    entity_count,
-                    relation_count
-                )?;
-                return Err(refused("Use --force to confirm deletion"));
+                return Err(refused(&format!(
+                    "Project '{}' has {} entities and {} relations\nUse --force to confirm deletion",
+                    name, entity_count, relation_count
+                )));
             }
 
             ctx.storage.delete_project(name).await?;
