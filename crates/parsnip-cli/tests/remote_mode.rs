@@ -169,13 +169,22 @@ fn concurrent_remote_clients_all_succeed() {
                     ])
                     .output()
                     .expect("run parsnip");
-                out.status.success()
+                (
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stdout).into_owned(),
+                    String::from_utf8_lossy(&out.stderr).into_owned(),
+                )
             })
         })
         .collect();
 
     for h in handles {
-        assert!(h.join().unwrap(), "a concurrent remote client failed");
+        let (code, stdout, stderr) = h.join().unwrap();
+        assert_eq!(
+            code,
+            Some(0),
+            "a concurrent remote client failed\nstdout: {stdout}\nstderr: {stderr}"
+        );
     }
 
     let listed = stdout_of(remote(&url).args(["entity", "list"]));
