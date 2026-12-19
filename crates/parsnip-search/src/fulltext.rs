@@ -7,24 +7,31 @@ use std::sync::RwLock;
 use tantivy::{
     collector::TopDocs,
     directory::MmapDirectory,
-    query::{BooleanQuery, EmptyQuery, Query, QueryParser},
-    schema::{Field, Schema, Value, STORED, STRING, TEXT},
-    Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument,
+    query::{BooleanQuery, Occur, Query, TermQuery},
+    schema::{Field, IndexRecordOption, Schema, Value, STORED, STRING, TEXT},
+    Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term,
 };
 
 use crate::filter::matches_type_and_tags;
 use crate::traits::{Result, SearchEngine, SearchError};
 use parsnip_core::{Entity, ProjectId, SearchQuery};
 
+/// The largest part of a query text that the index reads, in characters. The rest is cut.
+pub const MAX_QUERY_CHARS: usize = 2_000;
+
+/// The largest number of different words of a query text. The rest is cut.
+pub const MAX_QUERY_TERMS: usize = 64;
+
 /// The result of one full-text query.
 #[derive(Debug)]
 pub struct FullTextOutcome {
     /// The entities that match. The best match is first.
     pub hits: Vec<Entity>,
-    /// The messages of the tolerant parser. Empty when the query text is valid.
-    pub parser_errors: Vec<String>,
-    /// True when the parsed query has no clause, so that it can match nothing.
-    pub empty_query: bool,
+    /// The number of different words that the query has. With 0 the index can match
+    /// nothing.
+    pub terms: usize,
+    /// True when the query text was longer than the limits and a part of it was cut.
+    pub truncated: bool,
 }
 
 /// Full-text search engine using Tantivy
@@ -145,10 +152,74 @@ impl FullTextSearchEngine {
         Ok(())
     }
 
+    /// Make the index query from the plain words of the text.
+    ///
+    /// The text is not a query language. The tokenizer of each field splits it into words,
+    /// and each word is one optional term. Thus `-m` is the word `m` (the query parser of
+    /// tantivy read it as "not m"), `name:alice` is the two words `name` and `alice`, and
+    /// parentheses are only separators (the parser used the stack for each of them, and
+    /// 1,500 of them stopped the daemon).
+    ///
+    /// Gives the query, the number of different words, and `true` when the text was cut
+    /// to [`MAX_QUERY_CHARS`] or to [`MAX_QUERY_TERMS`].
+    fn plain_terms_query(&self, text: &str) -> Result<(BooleanQuery, usize, bool)> {
+        let mut truncated = false;
+        let text = match text.char_indices().nth(MAX_QUERY_CHARS) {
+            Some((cut, _)) => {
+                truncated = true;
+                &text[..cut]
+            }
+            None => text,
+        };
+
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+        let mut terms = 0;
+        for field in [self.name_field, self.content_field] {
+            let mut analyzer = self
+                .index
+                .tokenizer_for_field(field)
+                .map_err(|e| SearchError::Query(e.to_string()))?;
+            let mut stream = analyzer.token_stream(text);
+
+            let mut words: Vec<String> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+            while stream.advance() {
+                let word = &stream.token().text;
+                if seen.contains(word) {
+                    continue;
+                }
+                if words.len() == MAX_QUERY_TERMS {
+                    truncated = true;
+                    break;
+                }
+                seen.insert(word.clone());
+                words.push(word.clone());
+            }
+
+            terms = terms.max(words.len());
+            for word in words {
+                let term = Term::from_field_text(field, &word);
+                clauses.push((
+                    Occur::Should,
+                    Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs)),
+                ));
+            }
+        }
+
+        if truncated {
+            tracing::debug!(
+                max_chars = MAX_QUERY_CHARS,
+                max_terms = MAX_QUERY_TERMS,
+                "the query text is longer than the limits; the rest is cut"
+            );
+        }
+        Ok((BooleanQuery::new(clauses), terms, truncated))
+    }
+
     /// Run the query text against the index and give the hits in rank order.
     ///
-    /// The tolerant parser of tantivy reads the text, so text such as `foo:bar` or `a (b`
-    /// gives parser messages and not a failure. The caller decides what to do with them.
+    /// The text is plain words, see [`Self::plain_terms_query`]. A text with no word gives
+    /// no hit and `terms == 0`; the caller decides what to do then.
     ///
     /// `entities` supplies the entity of each hit. The key of a hit is the project id
     /// together with the entity name, because one name can be in two projects. A hit with
@@ -160,17 +231,19 @@ impl FullTextSearchEngine {
         entities: &[Entity],
         limit: usize,
     ) -> Result<FullTextOutcome> {
+        let (query, terms, truncated) = self.plain_terms_query(text)?;
+        if terms == 0 {
+            return Ok(FullTextOutcome {
+                hits: Vec::new(),
+                terms,
+                truncated,
+            });
+        }
         let searcher = self.reader.searcher();
-        let query_parser =
-            QueryParser::for_index(&self.index, vec![self.name_field, self.content_field]);
-
-        let (parsed_query, errors) = query_parser.parse_query_lenient(text);
-        let parser_errors: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
-        let empty_query = is_empty_query(parsed_query.as_ref());
 
         // Clamped: TopDocs::with_limit panics on 0, and the query may come off the network.
         let top_docs = searcher
-            .search(&parsed_query, &TopDocs::with_limit(limit.max(1)))
+            .search(&query, &TopDocs::with_limit(limit.max(1)))
             .map_err(|e| SearchError::Query(e.to_string()))?;
 
         let mut position_by_key: HashMap<(String, &str), usize> =
@@ -203,20 +276,15 @@ impl FullTextSearchEngine {
         }
         ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
 
-        tracing::debug!(
-            hits = ranked.len(),
-            parser_errors = parser_errors.len(),
-            empty_query,
-            "full-text query"
-        );
+        tracing::debug!(hits = ranked.len(), terms, truncated, "full-text query");
 
         Ok(FullTextOutcome {
             hits: ranked
                 .into_iter()
                 .map(|(_, position)| entities[position].clone())
                 .collect(),
-            parser_errors,
-            empty_query,
+            terms,
+            truncated,
         })
     }
 
@@ -237,16 +305,6 @@ impl FullTextSearchEngine {
         doc.add_text(self.content_field, content);
         doc
     }
-}
-
-/// True when the parsed query has no clause.
-fn is_empty_query(query: &dyn Query) -> bool {
-    if query.is::<EmptyQuery>() {
-        return true;
-    }
-    query
-        .downcast_ref::<BooleanQuery>()
-        .is_some_and(|boolean| boolean.clauses().is_empty())
 }
 
 #[async_trait]
@@ -384,33 +442,103 @@ mod tests {
         entity
     }
 
+    fn hit_names(outcome: &FullTextOutcome) -> Vec<&str> {
+        outcome.hits.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    /// The query parser read `-m` as "not m": the entity that has `-m` was not a result.
     #[test]
-    fn tolerant_parser_reports_errors_and_does_not_fail() {
-        let entities = vec![note(
-            &ProjectId::new(),
-            "kernel_note",
-            "the kernel has c++ code",
-        )];
+    fn hyphen_before_a_word_is_not_a_negation() {
+        let project = ProjectId::new();
+        let entities = vec![
+            note(&project, "status_note", "git status"),
+            note(&project, "commit_note", "git commit -m fix"),
+        ];
         let engine = indexed(&entities);
 
-        let valid = engine.query_ranked("kernel", &entities, 10).unwrap();
-        assert!(valid.parser_errors.is_empty());
-        assert!(!valid.empty_query);
-        assert_eq!(valid.hits.len(), 1);
+        let outcome = engine.query_ranked("git commit -m", &entities, 10).unwrap();
+        assert_eq!(hit_names(&outcome), ["commit_note", "status_note"]);
+        assert_eq!(outcome.terms, 3);
+        assert!(!outcome.truncated);
+    }
 
-        for text in ["foo:bar", "a (b", "c++ [x]", "[a TO", "-kernel"] {
-            let outcome = engine.query_ranked(text, &entities, 10).unwrap();
-            assert!(
-                !outcome.parser_errors.is_empty(),
-                "{text:?} must give a parser message"
-            );
-        }
+    /// The query text is plain words. It has no fields, no operators and no groups.
+    #[test]
+    fn query_syntax_characters_are_plain_text() {
+        let project = ProjectId::new();
+        let entities = vec![
+            note(&project, "alice", "an engineer"),
+            note(&project, "audio", "-MP3 CR rows"),
+            note(&project, "lang", "the kernel has c++ code in file x"),
+        ];
+        let engine = indexed(&entities);
 
-        for text in ["(", "\"", "\\", "~", "  "] {
+        for (text, expected) in [
+            ("name:alice", vec!["alice"]),
+            ("-MP3", vec!["audio"]),
+            ("CR -MP3", vec!["audio"]),
+            ("c++ [x]", vec!["lang"]),
+            ("kernel AND", vec!["lang"]),
+            ("\"kernel", vec!["lang"]),
+            ("kernel~2 ^4", vec!["lang"]),
+            ("NOT kernel", vec!["lang"]),
+        ] {
             let outcome = engine.query_ranked(text, &entities, 10).unwrap();
-            assert!(outcome.empty_query, "{text:?} must give an empty query");
-            assert!(outcome.hits.is_empty());
+            assert_eq!(hit_names(&outcome), expected, "query {text:?}");
         }
+    }
+
+    /// The query parser used the stack for each parenthesis. 1,500 of them stopped the
+    /// daemon with a stack overflow.
+    #[test]
+    fn deep_parentheses_do_not_use_the_stack() {
+        let entities = vec![note(&ProjectId::new(), "kernel_note", "the kernel")];
+        let engine = indexed(&entities);
+
+        let text = format!("{}kernel{}", "(".repeat(1500), ")".repeat(1500));
+        let outcome = engine.query_ranked(&text, &entities, 10).unwrap();
+        assert_eq!(hit_names(&outcome), ["kernel_note"]);
+    }
+
+    #[test]
+    fn text_with_no_word_gives_no_terms() {
+        let entities = vec![note(&ProjectId::new(), "kernel_note", "the kernel")];
+        let engine = indexed(&entities);
+
+        for text in ["", "  ", "(", "\"", "\\", "~", "((( )))", "-", "+", ":"] {
+            let outcome = engine.query_ranked(text, &entities, 10).unwrap();
+            assert_eq!(outcome.terms, 0, "{text:?}");
+            assert!(outcome.hits.is_empty(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn long_query_is_cut_to_a_safe_size() {
+        let entities = vec![
+            note(&ProjectId::new(), "first", "word0000"),
+            note(&ProjectId::new(), "late", "tail"),
+        ];
+        let engine = indexed(&entities);
+
+        // More words than the limit: the first words stay, the rest is cut.
+        let many: Vec<String> = (0..MAX_QUERY_TERMS + 20)
+            .map(|i| format!("word{i:04}"))
+            .collect();
+        let text = format!("{} tail", many.join(" "));
+        let outcome = engine.query_ranked(&text, &entities, 10).unwrap();
+        assert_eq!(outcome.terms, MAX_QUERY_TERMS);
+        assert!(outcome.truncated);
+        assert_eq!(hit_names(&outcome), ["first"]);
+
+        // More characters than the limit: a word after the limit is not in the query.
+        let text = format!("{} tail", "x ".repeat(MAX_QUERY_CHARS));
+        let outcome = engine.query_ranked(&text, &entities, 10).unwrap();
+        assert!(outcome.truncated);
+        assert!(outcome.hits.is_empty(), "{:?}", hit_names(&outcome));
+
+        // The cut is on a character boundary.
+        let text = "é".repeat(MAX_QUERY_CHARS + 5);
+        engine.query_ranked(&text, &entities, 10).unwrap();
     }
 
     #[test]

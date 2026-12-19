@@ -15,10 +15,10 @@ use crate::traits::SearchEngine;
 ///
 /// - `exact`: the text is a part of the name, the type, an observation or a tag.
 /// - `fuzzy`: the nucleo matcher. Without the `fuzzy` feature, `exact` does the search.
-/// - `fulltext`: the tantivy index, in rank order. `exact` does the search when the query
-///   parser reports an error.
-/// - `hybrid`: as `fulltext`, and `exact` also does the search when the parsed query is
-///   empty or when the index gives no hit. Thus a part of a word still gives a result.
+/// - `fulltext`: the tantivy index, in rank order. The query text is plain words; it is
+///   not a query language. `exact` does the search when the text has no word.
+/// - `hybrid`: as `fulltext`, and `exact` also does the search when the index gives no
+///   hit. Thus a part of a word still gives a result.
 /// - `vector`: no caller supplies embeddings, so `exact` does the search.
 ///
 /// Without the `fulltext` feature, `exact` does the search for `fulltext` and `hybrid`.
@@ -103,15 +103,15 @@ async fn run_full_text(query: &SearchQuery, entities: &[Entity]) -> SearchResult
         }
     };
 
-    let parser_failed = !outcome.parser_errors.is_empty();
+    // Text with no word (for example `(((`) has no term for the index.
+    let no_terms = outcome.terms == 0;
     let fall_back = match query.mode {
-        SearchMode::Hybrid => parser_failed || outcome.empty_query || outcome.hits.is_empty(),
-        _ => parser_failed,
+        SearchMode::Hybrid => no_terms || outcome.hits.is_empty(),
+        _ => no_terms,
     };
     if fall_back {
         tracing::debug!(
-            parser_errors = ?outcome.parser_errors,
-            empty_query = outcome.empty_query,
+            terms = outcome.terms,
             hits = outcome.hits.len(),
             "The exact engine does the search in place of the full-text index"
         );
@@ -271,7 +271,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn query_with_parser_errors_falls_back_to_exact() {
+    async fn text_with_a_colon_finds_its_words() {
         let p = ProjectId::new();
         let entities = vec![
             entity(&p, "ratio", "note", &["the scale is foo:bar here"]),
@@ -281,6 +281,74 @@ mod tests {
             let query = SearchQuery::new("foo:bar").with_mode(mode);
             let results = run_search(&query, &entities).await.unwrap();
             assert_eq!(names(&results), ["ratio"], "mode {mode:?}");
+        }
+    }
+
+    /// The query parser read `-m` as "not m" and removed the entity that has it.
+    #[tokio::test]
+    async fn hyphen_before_a_word_keeps_the_entity_that_has_it() {
+        let p = ProjectId::new();
+        let entities = vec![
+            entity(&p, "status_note", "note", &["git status"]),
+            entity(&p, "commit_note", "note", &["git commit -m fix"]),
+        ];
+        for mode in INDEX_MODES {
+            let query = SearchQuery::new("git commit -m").with_mode(mode);
+            let results = run_search(&query, &entities).await.unwrap();
+            assert_eq!(
+                names(&results),
+                ["commit_note", "status_note"],
+                "mode {mode:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn query_syntax_characters_are_plain_text_in_the_index_modes() {
+        let p = ProjectId::new();
+        let entities = vec![
+            entity(&p, "alice", "person", &["an engineer"]),
+            entity(&p, "audio", "note", &["-MP3 CR rows"]),
+            entity(&p, "lang", "note", &["the kernel has c++ code in file x"]),
+        ];
+        for mode in INDEX_MODES {
+            for (text, expected) in [
+                ("name:alice", "alice"),
+                ("-MP3", "audio"),
+                ("CR -MP3", "audio"),
+                ("c++ [x]", "lang"),
+            ] {
+                let query = SearchQuery::new(text).with_mode(mode);
+                let results = run_search(&query, &entities).await.unwrap();
+                assert_eq!(names(&results), [expected], "mode {mode:?}, query {text:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn deep_parentheses_give_a_result_in_each_mode() {
+        let p = ProjectId::new();
+        let entities = vec![entity(&p, "kernel_note", "note", &["the kernel"])];
+        let text = format!("{}kernel{}", "(".repeat(1500), ")".repeat(1500));
+        for mode in INDEX_MODES {
+            let query = SearchQuery::new(&text).with_mode(mode);
+            let results = run_search(&query, &entities).await.unwrap();
+            assert_eq!(names(&results), ["kernel_note"], "mode {mode:?}");
+        }
+    }
+
+    /// Text with no word has no term for the index. The exact engine does the search.
+    #[tokio::test]
+    async fn text_with_no_word_uses_the_exact_engine() {
+        let p = ProjectId::new();
+        let entities = vec![
+            entity(&p, "brackets", "note", &["the list is ((( here"]),
+            entity(&p, "other", "note", &["no match"]),
+        ];
+        for mode in INDEX_MODES {
+            let query = SearchQuery::new("(((").with_mode(mode);
+            let results = run_search(&query, &entities).await.unwrap();
+            assert_eq!(names(&results), ["brackets"], "mode {mode:?}");
         }
     }
 

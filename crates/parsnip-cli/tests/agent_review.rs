@@ -10,7 +10,7 @@ use tempfile::TempDir;
 
 mod common;
 
-use common::{finish, remote, start_daemon, stdout_of, FakeDaemon, Finished};
+use common::{finish, local, remote, start_daemon, stdout_of, FakeDaemon, Finished};
 
 /// A token file in `dir`.
 fn token_file(dir: &Path, name: &str, content: &str) -> PathBuf {
@@ -162,4 +162,96 @@ fn f1_loopback_daemon_is_reached_with_no_proxy() {
         "the proxy got a request for the loopback daemon: {:?}",
         proxy.requests()
     );
+}
+
+// ── F2: the query text is plain words ──────────────────────────────────────────
+
+/// Add an entity with one observation to the default project of a local database.
+fn add_note(dir: &Path, name: &str, observation: &str) {
+    stdout_of(local(dir).args(["entity", "add", name, "--type", "note", "-o", observation]));
+}
+
+/// The names of the search results in the order of the output (JSON format).
+fn search_order(cmd: &mut Command, args: &[&str]) -> Vec<String> {
+    let out = stdout_of(cmd.args(["--format", "json", "search"]).args(args));
+    let view: serde_json::Value =
+        serde_json::from_str(&out).unwrap_or_else(|e| panic!("not JSON ({e}): {out}"));
+    view["results"]
+        .as_array()
+        .expect("results array")
+        .iter()
+        .map(|hit| hit["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn plain_query_fixture() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    add_note(dir.path(), "status_note", "git status");
+    add_note(dir.path(), "commit_note", "git commit -m fix");
+    add_note(dir.path(), "alice", "an engineer");
+    add_note(dir.path(), "audio", "-MP3 CR rows");
+    add_note(dir.path(), "lang", "the kernel has c++ code in file x");
+    dir
+}
+
+#[test]
+fn f2_hyphen_before_a_word_is_not_a_negation() {
+    let dir = plain_query_fixture();
+    for mode in [None, Some("hybrid"), Some("fulltext")] {
+        let mut args = vec!["git commit -m"];
+        if let Some(mode) = mode {
+            args.extend(["--mode", mode]);
+        }
+        assert_eq!(
+            search_order(&mut local(dir.path()), &args),
+            ["commit_note", "status_note"],
+            "mode {mode:?}"
+        );
+    }
+}
+
+#[test]
+fn f2_query_syntax_characters_are_plain_text() {
+    let dir = plain_query_fixture();
+    for (query, expected) in [
+        ("name:alice", "alice"),
+        ("-MP3", "audio"),
+        ("CR -MP3", "audio"),
+        ("c++ [x]", "lang"),
+    ] {
+        for mode in [None, Some("hybrid"), Some("fulltext")] {
+            let mut args = vec![query];
+            if let Some(mode) = mode {
+                args.extend(["--mode", mode]);
+            }
+            assert_eq!(
+                search_order(&mut local(dir.path()), &args),
+                [expected],
+                "query {query:?}, mode {mode:?}"
+            );
+        }
+    }
+}
+
+/// The query with 1,500 parentheses stopped the daemon with a stack overflow.
+#[test]
+fn f2_deep_parentheses_do_not_stop_the_daemon() {
+    let dir = plain_query_fixture();
+    let daemon = start_daemon(dir.path(), None);
+    let query = format!("{}kernel{}", "(".repeat(1500), ")".repeat(1500));
+
+    for mode in ["hybrid", "fulltext", "exact", "fuzzy"] {
+        let result = finish(remote(&daemon.url).args(["search", &query, "--mode", mode]));
+        assert_exit(&result, 0);
+        assert!(result.stderr.is_empty(), "mode {mode}: {}", result.stderr);
+    }
+    assert_eq!(
+        search_order(&mut remote(&daemon.url), &[&query]),
+        ["lang"],
+        "the index finds the word between the parentheses"
+    );
+
+    // The daemon answers the next request.
+    let listed = stdout_of(remote(&daemon.url).args(["entity", "list"]));
+    assert!(listed.contains("5 found"), "{listed}");
 }
