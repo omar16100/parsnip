@@ -244,6 +244,21 @@ impl AppContext {
     pub async fn project_id(&self, name: &str) -> anyhow::Result<parsnip_core::ProjectId> {
         Ok(self.storage.get_or_create_project(name).await?.id)
     }
+
+    /// Find the id of a project. Do not create the project.
+    ///
+    /// All commands that only read, and all commands that change something that must be
+    /// there, use this lookup. Only `entity add`, `project create` and `import` create a
+    /// project. Before 0.3.0 each command with a new `-p` name created that project, and a
+    /// typing error in the name left an empty project in the database.
+    pub async fn find_project_id(
+        &self,
+        name: &str,
+    ) -> anyhow::Result<Option<parsnip_core::ProjectId>> {
+        let project = self.storage.get_project(name).await?;
+        tracing::debug!(project = name, found = project.is_some(), "project lookup");
+        Ok(project.map(|p| p.id))
+    }
 }
 
 /// Turn redb's bare lock message into something that says what to do about it.

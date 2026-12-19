@@ -3,7 +3,7 @@
 //! The message stays on stdout, because agents frequently hide stderr and because tools
 //! match its text. The process exit code is 1, so that a shell chain (`a && b`) stops.
 
-use parsnip_core::Entity;
+use parsnip_core::{Entity, ProjectId};
 
 use crate::exit::{SilentExit, EXIT_REFUSED};
 use crate::AppContext;
@@ -32,6 +32,48 @@ pub async fn entity_not_found(
 
     tracing::info!("{label} '{name}' not found in project '{project}'");
     SilentExit(EXIT_REFUSED).into()
+}
+
+/// Find the project of a command that only lists: `search`, `entity list` and
+/// `relation list`. The lookup does not create the project.
+///
+/// `None` means that the project does not exist. Then stderr has a note, and the caller
+/// prints its usual empty result with exit code 0.
+pub async fn project_for_list(
+    ctx: &AppContext,
+    project: &str,
+) -> anyhow::Result<Option<ProjectId>> {
+    let found = ctx.find_project_id(project).await?;
+    if found.is_none() {
+        note_missing_project(project);
+    }
+    Ok(found)
+}
+
+/// Find the project of a command that needs an entity. The lookup does not create the
+/// project.
+///
+/// When the project does not exist, the entity is not there: the error is the "not found"
+/// result for the entity, and stderr has a note about the project.
+pub async fn project_for_entity(
+    ctx: &AppContext,
+    project: &str,
+    label: &str,
+    name: &str,
+) -> anyhow::Result<ProjectId> {
+    match ctx.find_project_id(project).await? {
+        Some(project_id) => Ok(project_id),
+        None => {
+            note_missing_project(project);
+            Err(entity_not_found(ctx, project, label, name).await)
+        }
+    }
+}
+
+/// Tell the user on stderr that the project does not exist.
+pub fn note_missing_project(project: &str) {
+    tracing::info!("Project '{project}' does not exist");
+    eprintln!("Project '{project}' does not exist.");
 }
 
 /// Report a result that has one message line: a project that is not found, or a change

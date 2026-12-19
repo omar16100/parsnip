@@ -2,7 +2,7 @@
 
 use clap::{Args, Subcommand};
 
-use crate::commands::not_found::{entity_not_found, refused};
+use crate::commands::not_found::{entity_not_found, project_for_entity, project_for_list, refused};
 use crate::view::{
     emit, EntityDetailView, EntityListView, EntityRow, MutationView, ObservationRow,
 };
@@ -91,6 +91,8 @@ pub enum EntityCommands {
 }
 
 /// Delegates to [`AppContext::project_id`], which is atomic in remote mode.
+///
+/// It creates the project when it is not there, so only `entity add` uses it.
 async fn get_project_id(project_name: &str, ctx: &AppContext) -> anyhow::Result<ProjectId> {
     ctx.project_id(project_name).await
 }
@@ -146,8 +148,11 @@ pub async fn run(args: &EntityArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
             )?;
         }
         EntityCommands::List { r#type, tag, limit } => {
-            let project_id = get_project_id(&cli.project, ctx).await?;
-            let entities = ctx.storage.get_all_entities(&project_id).await?;
+            // A project that does not exist has no entities. The list does not create it.
+            let entities = match project_for_list(ctx, &cli.project).await? {
+                Some(project_id) => ctx.storage.get_all_entities(&project_id).await?,
+                None => Vec::new(),
+            };
 
             let filtered: Vec<_> = entities
                 .into_iter()
@@ -187,7 +192,7 @@ pub async fn run(args: &EntityArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
             emit(&view, cli.format)?;
         }
         EntityCommands::Get { name } => {
-            let project_id = get_project_id(&cli.project, ctx).await?;
+            let project_id = project_for_entity(ctx, &cli.project, "Entity", name).await?;
 
             match ctx.storage.get_entity(name, &project_id).await? {
                 Some(entity) => {
@@ -216,7 +221,7 @@ pub async fn run(args: &EntityArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
             }
         }
         EntityCommands::Delete { name, force } => {
-            let project_id = get_project_id(&cli.project, ctx).await?;
+            let project_id = project_for_entity(ctx, &cli.project, "Entity", name).await?;
 
             if !force {
                 // Check if entity exists first
@@ -236,7 +241,7 @@ pub async fn run(args: &EntityArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
             )?;
         }
         EntityCommands::Observe { name, content } => {
-            let project_id = get_project_id(&cli.project, ctx).await?;
+            let project_id = project_for_entity(ctx, &cli.project, "Entity", name).await?;
 
             match ctx.storage.get_entity(name, &project_id).await? {
                 Some(mut entity) => {
@@ -260,7 +265,7 @@ pub async fn run(args: &EntityArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
             remove_tag,
             set_type,
         } => {
-            let project_id = get_project_id(&cli.project, ctx).await?;
+            let project_id = project_for_entity(ctx, &cli.project, "Entity", name).await?;
 
             match ctx.storage.get_entity(name, &project_id).await? {
                 Some(mut entity) => {

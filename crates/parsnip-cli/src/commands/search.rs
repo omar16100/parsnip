@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use clap::Args;
 
+use crate::commands::not_found::project_for_list;
 use crate::view::{emit, SearchHit, SearchHitRelation, SearchView};
 use crate::{AppContext, Cli};
 use parsnip_core::{ProjectId, Relation, SearchMode, SearchQuery};
@@ -77,11 +78,6 @@ pub struct SearchArgs {
     pub include_relations: bool,
 }
 
-/// Delegates to [`AppContext::project_id`], which is atomic in remote mode.
-async fn get_project_id(project_name: &str, ctx: &AppContext) -> anyhow::Result<ProjectId> {
-    ctx.project_id(project_name).await
-}
-
 pub async fn run(args: &SearchArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Result<()> {
     let scope = if args.all_projects {
         "all projects"
@@ -116,13 +112,21 @@ pub async fn run(args: &SearchArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
             .with_fuzzy_threshold(args.threshold);
     }
 
-    // Set project scope
-    if args.all_projects {
+    // Set project scope. One lookup gives the project id for the query and for the local
+    // path below. The lookup does not create the project.
+    let project_id = if args.all_projects {
         query = query.in_all_projects();
+        None
     } else {
-        let project_id = get_project_id(&cli.project, ctx).await?;
-        query = query.in_project(project_id);
-    }
+        match project_for_list(ctx, &cli.project).await? {
+            Some(project_id) => {
+                query = query.in_project(project_id.clone());
+                Some(project_id)
+            }
+            // A project that does not exist has no results.
+            None => return render_results(&[], args, cli, ctx, scope).await,
+        }
+    };
 
     // In remote mode the daemon runs the search. Pulling the whole entity set across the
     // network per query would be wasteful, and full-text cannot work client-side at all
@@ -134,11 +138,9 @@ pub async fn run(args: &SearchArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
     }
 
     // Get entities to search
-    let entities = if args.all_projects {
-        ctx.storage.get_all_entities_all_projects().await?
-    } else {
-        let project_id = get_project_id(&cli.project, ctx).await?;
-        ctx.storage.get_all_entities(&project_id).await?
+    let entities = match &project_id {
+        Some(project_id) => ctx.storage.get_all_entities(project_id).await?,
+        None => ctx.storage.get_all_entities_all_projects().await?,
     };
 
     // One function has the mode switch. The daemon and the MCP server call the same

@@ -4,12 +4,14 @@ use std::collections::HashMap;
 
 use clap::{Args, Subcommand};
 
-use crate::commands::not_found::entity_not_found;
+use crate::commands::not_found::{
+    entity_not_found, note_missing_project, project_for_entity, project_for_list, refused,
+};
 use crate::view::{
     emit, FindPathView, MutationView, PathView, RelationListView, RelationRow, TraversalView,
 };
 use crate::{AppContext, Cli};
-use parsnip_core::{Direction, ProjectId, Relation, TraversalEngine, TraversalQuery};
+use parsnip_core::{Direction, Relation, TraversalEngine, TraversalQuery};
 
 #[derive(Args)]
 pub struct RelationArgs {
@@ -93,11 +95,6 @@ pub enum RelationCommands {
     },
 }
 
-/// Delegates to [`AppContext::project_id`], which is atomic in remote mode.
-async fn get_project_id(project_name: &str, ctx: &AppContext) -> anyhow::Result<ProjectId> {
-    ctx.project_id(project_name).await
-}
-
 pub async fn run(args: &RelationArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Result<()> {
     tracing::debug!("Running relation command for project: {}", cli.project);
 
@@ -108,7 +105,7 @@ pub async fn run(args: &RelationArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Re
             r#type,
             weight,
         } => {
-            let project_id = get_project_id(&cli.project, ctx).await?;
+            let project_id = project_for_entity(ctx, &cli.project, "Source entity", from).await?;
 
             // Check if both entities exist
             if ctx.storage.get_entity(from, &project_id).await?.is_none() {
@@ -138,8 +135,11 @@ pub async fn run(args: &RelationArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Re
             )?;
         }
         RelationCommands::List { from, to, r#type } => {
-            let project_id = get_project_id(&cli.project, ctx).await?;
-            let relations = ctx.storage.get_all_relations(&project_id).await?;
+            // A project that does not exist has no relations. The list does not create it.
+            let relations = match project_for_list(ctx, &cli.project).await? {
+                Some(project_id) => ctx.storage.get_all_relations(&project_id).await?,
+                None => Vec::new(),
+            };
 
             let filtered: Vec<_> = relations
                 .into_iter()
@@ -180,7 +180,13 @@ pub async fn run(args: &RelationArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Re
             emit(&view, cli.format)?;
         }
         RelationCommands::Delete { from, to, r#type } => {
-            let project_id = get_project_id(&cli.project, ctx).await?;
+            let Some(project_id) = ctx.find_project_id(&cli.project).await? else {
+                note_missing_project(&cli.project);
+                return Err(refused(&format!(
+                    "Relation '{} -[{}]-> {}' not found in project '{}'",
+                    from, r#type, to, cli.project
+                )));
+            };
 
             ctx.storage
                 .delete_relation(from, to, r#type, &project_id)
@@ -198,7 +204,7 @@ pub async fn run(args: &RelationArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Re
             relation_types,
             entity_types,
         } => {
-            let project_id = get_project_id(&cli.project, ctx).await?;
+            let project_id = project_for_entity(ctx, &cli.project, "Entity", start).await?;
 
             // Check if starting entity exists
             if ctx.storage.get_entity(start, &project_id).await?.is_none() {
@@ -280,7 +286,7 @@ pub async fn run(args: &RelationArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Re
             entity_types,
             max_depth,
         } => {
-            let project_id = get_project_id(&cli.project, ctx).await?;
+            let project_id = project_for_entity(ctx, &cli.project, "Entity", from).await?;
 
             // Check if both entities exist
             if ctx.storage.get_entity(from, &project_id).await?.is_none() {

@@ -799,3 +799,207 @@ fn c5_remote_all_projects_search_shows_the_projects() {
     assert!(remote_table.contains(" @work\n"), "{remote_table}");
     assert_eq!(remote_table, local_table);
 }
+
+// ── C6: read commands do not create a project ──────────────────────────────────
+
+const NO_PROJECT_NOTE: &str = "Project 'nope' does not exist.\n";
+
+/// The commands that give an empty result for a project that does not exist.
+fn empty_result_commands() -> Vec<(Vec<&'static str>, &'static str)> {
+    vec![
+        (
+            vec!["-p", "nope", "search", "x"],
+            "No results found in nope\n",
+        ),
+        (
+            vec!["-p", "nope", "search", "--tag", "t"],
+            "No results found in nope\n",
+        ),
+        (
+            vec!["-p", "nope", "entity", "list"],
+            "No entities found in project 'nope'\n",
+        ),
+        (
+            vec!["-p", "nope", "relation", "list"],
+            "No relations found in project 'nope'\n",
+        ),
+    ]
+}
+
+/// The commands that give "not found" for a project that does not exist.
+fn not_found_commands() -> Vec<(Vec<&'static str>, &'static str)> {
+    let entity = "Entity 'x' not found in project 'nope'";
+    vec![
+        (vec!["-p", "nope", "entity", "get", "x"], entity),
+        (
+            vec!["-p", "nope", "entity", "observe", "x", "a fact"],
+            entity,
+        ),
+        (
+            vec!["-p", "nope", "entity", "update", "x", "--add-tag", "t"],
+            entity,
+        ),
+        (vec!["-p", "nope", "entity", "delete", "x"], entity),
+        (
+            vec!["-p", "nope", "entity", "delete", "x", "--force"],
+            entity,
+        ),
+        (
+            vec!["-p", "nope", "relation", "add", "x", "y", "-t", "knows"],
+            "Source entity 'x' not found in project 'nope'",
+        ),
+        (
+            vec!["-p", "nope", "relation", "delete", "x", "y", "-t", "knows"],
+            "Relation 'x -[knows]-> y' not found in project 'nope'",
+        ),
+        (vec!["-p", "nope", "relation", "traverse", "x"], entity),
+        (
+            vec!["-p", "nope", "relation", "find-path", "x", "y"],
+            entity,
+        ),
+        (vec!["project", "stats", "nope"], "Project 'nope' not found"),
+        (
+            vec!["-p", "nope", "project", "stats"],
+            "Project 'nope' not found",
+        ),
+        (vec!["project", "use", "nope"], "Project 'nope' not found"),
+        (
+            vec!["project", "delete", "nope", "--force"],
+            "Project 'nope' not found",
+        ),
+        (vec!["-p", "nope", "export"], "Project 'nope' not found"),
+    ]
+}
+
+#[test]
+fn c6_list_commands_on_a_missing_project_give_an_empty_result_and_create_nothing() {
+    let dir = TempDir::new().unwrap();
+
+    for (args, expected_stdout) in empty_result_commands() {
+        let result = finish(local(dir.path()).args(&args));
+        assert_eq!(result.code, Some(0), "{args:?}: {}", result.stderr);
+        assert_eq!(result.stdout, expected_stdout, "{args:?}");
+        assert_eq!(result.stderr, NO_PROJECT_NOTE, "{args:?}");
+    }
+
+    let projects = stdout_of(local(dir.path()).args(["project", "list"]));
+    assert!(
+        projects.starts_with("No projects found"),
+        "a read command must not create a project: {projects}"
+    );
+}
+
+#[test]
+fn c6_other_commands_on_a_missing_project_give_not_found_and_create_nothing() {
+    let dir = TempDir::new().unwrap();
+    let config_home = TempDir::new().unwrap();
+
+    for (args, message) in not_found_commands() {
+        let result = finish(
+            local(dir.path())
+                .env("XDG_CONFIG_HOME", config_home.path())
+                .args(&args),
+        );
+        assert_not_found(&result, message);
+    }
+
+    let projects = stdout_of(local(dir.path()).args(["project", "list"]));
+    assert!(
+        projects.starts_with("No projects found"),
+        "these commands must not create a project: {projects}"
+    );
+}
+
+#[test]
+fn c6_entity_command_on_a_missing_project_names_the_project_and_gives_the_hint() {
+    let dir = TempDir::new().unwrap();
+    add_local(dir.path(), "work", "x");
+
+    let result = finish(local(dir.path()).args(["-p", "nope", "entity", "get", "x"]));
+    assert_not_found(&result, "Entity 'x' not found in project 'nope'");
+    assert_eq!(
+        result.stdout.lines().last(),
+        Some("Found in project: work (use -p work)"),
+        "{}",
+        result.stdout
+    );
+    assert_eq!(result.stderr, NO_PROJECT_NOTE);
+}
+
+#[test]
+fn c6_only_add_create_and_import_create_a_project() {
+    let dir = TempDir::new().unwrap();
+    let project_names = |dir: &Path| -> Vec<String> {
+        let view = json_of(local(dir).args(["--format", "json", "project", "list"]));
+        let mut names: Vec<String> = view["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap().to_string())
+            .collect();
+        names.sort();
+        names
+    };
+
+    add_local(dir.path(), "by_add", "x");
+    stdout_of(local(dir.path()).args(["project", "create", "by_create"]));
+    assert_eq!(project_names(dir.path()), ["by_add", "by_create"]);
+
+    let export_path = dir.path().join("export.json");
+    stdout_of(
+        local(dir.path())
+            .args(["-p", "by_add", "export", "-o"])
+            .arg(&export_path),
+    );
+    stdout_of(
+        local(dir.path())
+            .arg("import")
+            .arg(&export_path)
+            .args(["--target-project", "by_import"]),
+    );
+    assert_eq!(
+        project_names(dir.path()),
+        ["by_add", "by_create", "by_import"]
+    );
+
+    // A project that exists gives results with no note on stderr.
+    let result = finish(local(dir.path()).args(["-p", "by_import", "entity", "list"]));
+    assert_eq!(result.code, Some(0));
+    assert!(result.stdout.contains("x (note)"), "{}", result.stdout);
+    assert!(result.stderr.is_empty(), "{}", result.stderr);
+}
+
+#[test]
+fn c6_remote_read_commands_do_not_create_a_project() {
+    let dir = TempDir::new().unwrap();
+    let daemon = start_daemon(dir.path(), None);
+    let url = &daemon.url;
+
+    for (args, expected_stdout) in empty_result_commands() {
+        let result = finish(remote(url).args(&args));
+        assert_eq!(result.code, Some(0), "{args:?}: {}", result.stderr);
+        assert_eq!(result.stdout, expected_stdout, "{args:?}");
+        assert_eq!(result.stderr, NO_PROJECT_NOTE, "{args:?}");
+    }
+
+    let config_home = TempDir::new().unwrap();
+    for (args, message) in not_found_commands() {
+        let result = finish(
+            remote(url)
+                .env("XDG_CONFIG_HOME", config_home.path())
+                .args(&args),
+        );
+        assert_not_found(&result, message);
+    }
+
+    let projects = stdout_of(remote(url).args(["project", "list"]));
+    assert!(
+        projects.starts_with("No projects found"),
+        "a read command must not create a project on the daemon: {projects}"
+    );
+
+    // `entity add` still creates the project.
+    stdout_of(remote(url).args(["-p", "made", "entity", "add", "x", "--type", "note"]));
+    let projects = stdout_of(remote(url).args(["project", "list"]));
+    assert!(projects.contains("made"), "{projects}");
+}
