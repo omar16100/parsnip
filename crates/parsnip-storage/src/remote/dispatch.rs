@@ -10,7 +10,7 @@ use std::sync::Arc;
 use parsnip_core::limits::{
     validate_batch_entities, validate_batch_relations, validate_project_name,
 };
-use parsnip_core::{Graph, Project};
+use parsnip_core::{Graph, Project, ProjectId};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -21,7 +21,7 @@ use super::protocol::{
     ProjectIdOnlyParams, ProjectIdParams, RelationsParams, SaveEntityParams, SaveGraphParams,
     SaveProjectParams, SaveRelationParams,
 };
-use crate::mutation::EntityMutation;
+use crate::mutation::{EntityMutation, EntityMutationOutcome};
 use crate::traits::StorageBackend;
 
 /// Dispatches storage RPC methods against a local backend.
@@ -31,8 +31,9 @@ use crate::traits::StorageBackend;
 pub struct StorageDispatcher<S: StorageBackend + ?Sized> {
     backend: Arc<S>,
     project_create_lock: tokio::sync::Mutex<()>,
-    /// Held for the read and the save of `storage/mutate_entity`, so that the mutations
-    /// of two clients cannot mix.
+    /// Held for each write of an entity: the read and the save of a mutation, a save, a
+    /// delete, a batch and a graph. Thus no write can go between the read and the save
+    /// of a mutation. No method that holds it calls a method that takes it.
     entity_mutation_lock: tokio::sync::Mutex<()>,
 }
 
@@ -79,6 +80,29 @@ impl<S: StorageBackend + ?Sized> StorageDispatcher<S> {
         self.backend.get_or_create_project(name).await.map_err(wire)
     }
 
+    /// Change one entity as one step, under the entity lock.
+    ///
+    /// Public so that the MCP tools in the same process change an entity under the same
+    /// lock as the storage RPC clients. A tool that did its own read and save lost
+    /// changes when it ran in parallel with `storage/mutate_entity`.
+    pub async fn mutate_entity(
+        &self,
+        mutation: &EntityMutation,
+    ) -> Result<EntityMutationOutcome, WireError> {
+        let _guard = self.entity_mutation_lock.lock().await;
+        self.backend.mutate_entity(mutation).await.map_err(wire)
+    }
+
+    /// Delete one entity under the entity lock. Without the lock, the save of a mutation
+    /// that read the entity before the delete put the entity back.
+    pub async fn delete_entity(&self, name: &str, project_id: &ProjectId) -> Result<(), WireError> {
+        let _guard = self.entity_mutation_lock.lock().await;
+        self.backend
+            .delete_entity(name, project_id)
+            .await
+            .map_err(wire)
+    }
+
     /// Run one storage RPC call.
     pub async fn dispatch(&self, method: &str, params: Value) -> Result<Value, WireError> {
         let b = &self.backend;
@@ -89,6 +113,11 @@ impl<S: StorageBackend + ?Sized> StorageDispatcher<S> {
             // ── Entities ────────────────────────────────────────────────────────────
             method::SAVE_ENTITY => {
                 let p: SaveEntityParams = parse(params)?;
+                // Under the entity lock: the save cannot go between the read and the save
+                // of a mutation. A client that reads an entity and then sends this save
+                // (a client older than 0.3.0) can still lose a change of a different
+                // client, because its read is a separate request.
+                let _guard = self.entity_mutation_lock.lock().await;
                 b.save_entity(&p.entity).await.map_err(wire)?;
                 ok(())
             }
@@ -105,21 +134,16 @@ impl<S: StorageBackend + ?Sized> StorageDispatcher<S> {
             }
             method::DELETE_ENTITY => {
                 let p: DeleteEntityParams = parse(params)?;
-                b.delete_entity(&p.name, &p.project_id)
-                    .await
-                    .map_err(wire)?;
+                self.delete_entity(&p.name, &p.project_id).await?;
                 ok(())
             }
 
             method::MUTATE_ENTITY => {
                 let mutation: EntityMutation = parse(params)?;
-                // One lock for all entity mutations of this daemon. Without it two
-                // clients each read the same entity and each save their copy, and one
-                // change is lost. The existing methods `get_entity` and `save_entity`
-                // do not take this lock: a client that uses them (an older client) can
-                // still lose a change.
-                let _guard = self.entity_mutation_lock.lock().await;
-                ok(b.mutate_entity(&mutation).await.map_err(wire)?)
+                // One lock for all entity writes of this daemon. Without it two clients
+                // each read the same entity and each save their copy, and one change is
+                // lost.
+                ok(self.mutate_entity(&mutation).await?)
             }
 
             // ── Relations ───────────────────────────────────────────────────────────
@@ -205,6 +229,8 @@ impl<S: StorageBackend + ?Sized> StorageDispatcher<S> {
             method::GET_ALL_PROJECTS => ok(b.get_all_projects().await.map_err(wire)?),
             method::DELETE_PROJECT => {
                 let p: NameParams = parse(params)?;
+                // The delete of a project deletes its entities, so it is an entity write.
+                let _guard = self.entity_mutation_lock.lock().await;
                 b.delete_project(&p.name).await.map_err(wire)?;
                 ok(())
             }
@@ -230,12 +256,14 @@ impl<S: StorageBackend + ?Sized> StorageDispatcher<S> {
                     entities: p.graph.entities,
                     relations: p.graph.relations,
                 };
+                let _guard = self.entity_mutation_lock.lock().await;
                 b.save_graph(&graph, &p.project_id).await.map_err(wire)?;
                 ok(())
             }
             method::SAVE_ENTITIES_BATCH => {
                 let p: EntitiesParams = parse(params)?;
                 validate_batch(p.entities.len(), 0)?;
+                let _guard = self.entity_mutation_lock.lock().await;
                 b.save_entities_batch(&p.entities).await.map_err(wire)?;
                 ok(())
             }

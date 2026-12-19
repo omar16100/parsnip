@@ -572,6 +572,20 @@ async fn run(cli: Cli, token_from_env: bool) -> anyhow::Result<()> {
         Commands::Import(args) => io::run_import(args, &cli, &ctx).await?,
         Commands::Export(args) => io::run_export(args, &cli, &ctx).await?,
         Commands::Serve(args) => {
+            // A server whose storage is a daemon is a proxy. Its tools change an entity
+            // through `mutate_entity`; an older daemon does not have that method.
+            #[cfg(feature = "remote")]
+            if let Some(remote) = &ctx.remote {
+                use parsnip_storage::remote::client::CAPABILITY_STORAGE_V2;
+                if !remote.has_capability(CAPABILITY_STORAGE_V2) {
+                    tracing::warn!(
+                        "The daemon is older than this proxy (it has no {}). Each change \
+                         of an entity is a read and then a save in two requests: a \
+                         parallel change of the same entity can be lost.",
+                        CAPABILITY_STORAGE_V2
+                    );
+                }
+            }
             let server = Arc::new(McpServer::new(ctx.storage.clone()));
             match args.transport.as_str() {
                 #[cfg(feature = "sse")]

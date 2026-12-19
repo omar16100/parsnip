@@ -34,6 +34,10 @@ pub struct EntityMutation {
     /// Observations to add.
     #[serde(default)]
     pub add_observations: Vec<String>,
+    /// Observations to remove: each observation that has one of these contents. Not used
+    /// when `create` is set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_observations: Vec<String>,
     /// Tags to add.
     #[serde(default)]
     pub add_tags: Vec<String>,
@@ -79,6 +83,7 @@ impl EntityMutation {
             name: name.into(),
             create: None,
             add_observations: Vec::new(),
+            remove_observations: Vec::new(),
             add_tags: Vec::new(),
             remove_tags: Vec::new(),
             set_type: None,
@@ -93,8 +98,8 @@ pub enum EntityMutationOutcome {
     /// The entity was made, or it replaced an entity with the same name.
     Created,
     /// The entity was there. `changes` has one text for each change that was made, in
-    /// this sequence: observations, added tags, removed tags, type. With no change the
-    /// entity was not saved.
+    /// this sequence: added observations, removed observations, added tags, removed tags,
+    /// type. With no change the entity was not saved.
     Updated {
         #[serde(default)]
         changes: Vec<String>,
@@ -156,6 +161,11 @@ pub async fn read_modify_write<S: StorageBackend + ?Sized>(
     for observation in &mutation.add_observations {
         entity.add_observation(observation);
         changes.push(format!("added observation: {observation}"));
+    }
+    for content in &mutation.remove_observations {
+        if entity.remove_observation(content) > 0 {
+            changes.push(format!("removed observation: {content}"));
+        }
     }
     for tag in &mutation.add_tags {
         entity.add_tag(tag);
@@ -303,6 +313,32 @@ mod tests {
         assert_eq!(entity.entity_type.0, "final");
         assert_eq!(entity.tags, ["keep", "new"]);
         assert_eq!(observations(&store, &project, "x").await, ["one", "two"]);
+    }
+
+    #[tokio::test]
+    async fn update_removes_observations_by_their_content() {
+        let store = MemoryStorage::new();
+        let project = ProjectId::new();
+        let mut create = EntityMutation::create(project.clone(), "x", "note", false);
+        create.add_observations = vec!["keep".into(), "drop".into(), "drop".into()];
+        read_modify_write(&store, &create).await.unwrap();
+
+        let update = EntityMutation {
+            remove_observations: vec!["drop".into(), "absent".into()],
+            ..EntityMutation::update(project.clone(), "x")
+        };
+        assert_eq!(
+            read_modify_write(&store, &update).await.unwrap(),
+            EntityMutationOutcome::Updated {
+                changes: vec!["removed observation: drop".into()],
+                missing_tags: vec![],
+            }
+        );
+        assert_eq!(observations(&store, &project, "x").await, ["keep"]);
+
+        // A request from a client that does not know the field has no such key.
+        let json = serde_json::to_value(EntityMutation::update(project, "x")).unwrap();
+        assert!(json.get("remove_observations").is_none());
     }
 
     #[tokio::test]

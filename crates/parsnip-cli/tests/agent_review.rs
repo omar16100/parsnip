@@ -1354,3 +1354,198 @@ fn g2_refusals_keep_exit_code_1_when_stdout_is_closed() {
     // Nothing was deleted.
     stdout_of(local(dir.path()).args(["-p", "pp", "entity", "get", "x"]));
 }
+
+// ── G3: the entity lock covers each write of an entity in the daemon ───────────
+
+/// One MCP tool call to a daemon. Give the text of the tool result.
+fn mcp_tool(url: &str, name: &str, arguments: serde_json::Value) -> String {
+    let answer = common::rpc(
+        url,
+        "tools/call",
+        serde_json::json!({"name": name, "arguments": arguments}),
+    );
+    assert!(answer["error"].is_null(), "{name}: {answer}");
+    assert!(
+        answer["result"].get("isError").is_none(),
+        "{name}: {answer}"
+    );
+    answer["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The MCP tool `add_observations` did its own read and save. In parallel with the
+/// `entity observe` of the CLI, observations were lost.
+#[test]
+fn g3_cli_observe_and_mcp_add_observations_in_parallel_keep_each_observation() {
+    let dir = TempDir::new().unwrap();
+    let daemon = start_daemon(dir.path(), None);
+    stdout_of(remote(&daemon.url).args(["entity", "add", "target", "--type", "note"]));
+
+    let mut handles = Vec::new();
+    for i in 0..15 {
+        let url = daemon.url.clone();
+        handles.push(std::thread::spawn(move || {
+            let result = finish(
+                remote(&url)
+                    .args(["entity", "observe", "target"])
+                    .arg(format!("cli {i:02}")),
+            );
+            assert_exit(&result, 0);
+        }));
+        let url = daemon.url.clone();
+        handles.push(std::thread::spawn(move || {
+            let text = mcp_tool(
+                &url,
+                "add_observations",
+                serde_json::json!({"observations": [
+                    {"entityName": "target", "observations": [format!("mcp {i:02}")]}
+                ]}),
+            );
+            assert!(text.contains("Added 1 observations"), "{text}");
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    let detail = entity_json(&mut remote(&daemon.url), "target");
+    let mut expected: Vec<String> = (0..15)
+        .flat_map(|i| [format!("cli {i:02}"), format!("mcp {i:02}")])
+        .collect();
+    expected.sort();
+    assert_eq!(strings(&detail["observations"], Some("content")), expected);
+}
+
+/// A delete in parallel with observes. After a successful delete the entity is absent:
+/// an observe that read the entity before the delete does not put it back, and an observe
+/// after the delete gives "not found".
+#[test]
+fn g3_entity_is_absent_after_a_delete_that_ran_in_parallel_with_observes() {
+    let dir = TempDir::new().unwrap();
+    let daemon = start_daemon(dir.path(), None);
+    stdout_of(remote(&daemon.url).args(["entity", "add", "seed", "--type", "note"]));
+
+    for round in 0..12 {
+        let name = format!("victim_{round:02}");
+        stdout_of(remote(&daemon.url).args(["entity", "add", &name, "--type", "note"]));
+
+        let mut commands: Vec<Vec<String>> = (0..6)
+            .map(|i| {
+                vec![
+                    "entity".to_string(),
+                    "observe".to_string(),
+                    name.clone(),
+                    format!("obs {i}"),
+                ]
+            })
+            .collect();
+        commands.insert(
+            3,
+            vec![
+                "entity".to_string(),
+                "delete".to_string(),
+                name.clone(),
+                "--force".to_string(),
+            ],
+        );
+        let results = run_in_parallel(&daemon.url, commands);
+
+        // The delete is successful: the entity was there.
+        assert_exit(&results[3], 0);
+        for (i, result) in results.iter().enumerate() {
+            if i == 3 {
+                continue;
+            }
+            // Before the delete: success. After the delete: "not found".
+            match result.code {
+                Some(0) => assert!(result.stdout.starts_with("Added observation to")),
+                Some(1) => assert_eq!(
+                    result.stdout,
+                    format!("Entity '{name}' not found in project 'default'\n")
+                ),
+                other => panic!("round {round}: exit code {other:?}: {}", result.stderr),
+            }
+        }
+
+        let after = finish(remote(&daemon.url).args(["entity", "get", &name]));
+        assert_eq!(
+            after.code,
+            Some(1),
+            "round {round}: the entity is there after its delete: {}",
+            after.stdout
+        );
+    }
+}
+
+const OLDER_DAEMON_WRITE_NOTE: &str = "it has no storage/v2";
+
+/// Against a daemon with no `storage/v2` the client reads and then saves, and a parallel
+/// change can be lost (30 parallel observes against a daemon of 0.2.0 kept 3). The user
+/// gets one note about that for each process.
+#[test]
+fn g3_entity_change_on_an_older_daemon_prints_one_note() {
+    use parsnip_core::{Entity, Project};
+
+    let project = Project::new("default");
+    let entity = Entity::new(project.id.clone(), "x", "note");
+    let handler = move |method: &str, params: &serde_json::Value| match method {
+        "storage/get_project" | "storage/get_or_create_project" => {
+            serde_json::to_value(&project).unwrap()
+        }
+        "storage/get_entity" => serde_json::to_value(&entity).unwrap(),
+        "storage/mutate_entity" if params["create"].is_object() => {
+            serde_json::json!({"outcome": "created"})
+        }
+        "storage/mutate_entity" => {
+            serde_json::json!({"outcome": "updated", "changes": ["added tag: t"]})
+        }
+        _ => serde_json::Value::Null,
+    };
+
+    for args in [
+        vec!["entity", "observe", "x", "a fact"],
+        vec![
+            "entity",
+            "update",
+            "x",
+            "--add-tag",
+            "t",
+            "--add-obs",
+            "a fact",
+        ],
+        vec!["entity", "add", "x", "--type", "note", "--replace"],
+    ] {
+        let old = FakeDaemon::start(&["storage/v1", "search/v1"], None, handler.clone());
+        let result = finish(remote(&old.url).args(&args));
+        assert_exit(&result, 0);
+        assert_eq!(
+            result.stderr.matches(OLDER_DAEMON_WRITE_NOTE).count(),
+            1,
+            "{args:?}: one note on stderr: {}",
+            result.stderr
+        );
+        assert!(result.stderr.contains("can be lost"), "{}", result.stderr);
+        assert!(old
+            .accepted_methods()
+            .contains(&"storage/save_entity".to_string()));
+
+        let current = FakeDaemon::start(
+            &["storage/v1", "search/v1", "search/v2", "storage/v2"],
+            None,
+            handler.clone(),
+        );
+        let result = finish(remote(&current.url).args(&args));
+        assert_eq!(result.stderr, "", "{args:?}: no note for a current daemon");
+    }
+
+    // A command that changes no entity has no note.
+    let old = FakeDaemon::start(&["storage/v1", "search/v1"], None, handler);
+    let result = finish(remote(&old.url).args(["entity", "get", "x"]));
+    assert!(
+        !result.stderr.contains(OLDER_DAEMON_WRITE_NOTE),
+        "{}",
+        result.stderr
+    );
+}

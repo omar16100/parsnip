@@ -9,7 +9,7 @@ use parsnip_core::{
 };
 use parsnip_search::run_search_off_thread;
 use parsnip_storage::remote::{StorageDispatcher, STORAGE_ERROR_CODE};
-use parsnip_storage::StorageBackend;
+use parsnip_storage::{EntityMutation, EntityMutationOutcome, StorageBackend};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -273,6 +273,27 @@ impl<S: StorageBackend + ?Sized + Send + Sync + 'static> McpServer<S> {
             .map_err(|e| anyhow::anyhow!("{e}"))
     }
 
+    /// Change an entity that must be there, as one step under the entity lock of the
+    /// dispatcher. The storage RPC `storage/mutate_entity` uses the same lock.
+    ///
+    /// The tools that change an entity did their own read and save. A change by a
+    /// different client between the two was lost.
+    ///
+    /// `Err` is the tool response for an entity that is not there or for a storage error.
+    async fn update_entity(&self, mutation: &EntityMutation) -> Result<(), ToolCallResponse> {
+        match self.dispatcher.mutate_entity(mutation).await {
+            Ok(EntityMutationOutcome::NotFound) => Err(ToolCallResponse::error(format!(
+                "Entity not found: {}",
+                mutation.name
+            ))),
+            Ok(outcome) => {
+                tracing::debug!(entity = %mutation.name, ?outcome, "tool changed an entity");
+                Ok(())
+            }
+            Err(e) => Err(ToolCallResponse::error(format!("Storage error: {}", e))),
+        }
+    }
+
     async fn handle_search(&self, args: serde_json::Value) -> ToolCallResponse {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -419,15 +440,18 @@ impl<S: StorageBackend + ?Sized + Send + Sync + 'static> McpServer<S> {
                 }
             }
 
-            let mut entity =
-                Entity::new(project.id.clone(), &input.name, input.entity_type.as_str());
-            for obs in input.observations {
-                entity.add_observation(&obs);
-            }
-            for tag in input.tags {
-                entity.add_tag(&tag);
-            }
-            if let Err(e) = self.storage.save_entity(&entity).await {
+            // The tool replaces an entity that has the same name, as before. The create
+            // goes through the dispatcher, so it is under the entity lock: a mutation
+            // that runs cannot put the old entity back.
+            let mut mutation = EntityMutation::create(
+                project.id.clone(),
+                &input.name,
+                input.entity_type.as_str(),
+                true,
+            );
+            mutation.add_observations = input.observations;
+            mutation.add_tags = input.tags;
+            if let Err(e) = self.dispatcher.mutate_entity(&mutation).await {
                 return ToolCallResponse::error(format!("Failed to save entity: {}", e));
             }
             created += 1;
@@ -464,29 +488,15 @@ impl<S: StorageBackend + ?Sized + Send + Sync + 'static> McpServer<S> {
 
         let mut added = 0;
         for input in args.observations {
-            let entity = match self
-                .storage
-                .get_entity(&input.entity_name, &project.id)
-                .await
-            {
-                Ok(Some(e)) => e,
-                Ok(None) => {
-                    return ToolCallResponse::error(format!(
-                        "Entity not found: {}",
-                        input.entity_name
-                    ))
-                }
-                Err(e) => return ToolCallResponse::error(format!("Storage error: {}", e)),
+            let count = input.observations.len();
+            let mutation = EntityMutation {
+                add_observations: input.observations,
+                ..EntityMutation::update(project.id.clone(), &input.entity_name)
             };
-
-            let mut updated = entity;
-            for obs in &input.observations {
-                updated.add_observation(obs);
+            if let Err(response) = self.update_entity(&mutation).await {
+                return response;
             }
-            if let Err(e) = self.storage.save_entity(&updated).await {
-                return ToolCallResponse::error(format!("Failed to save entity: {}", e));
-            }
-            added += input.observations.len();
+            added += count;
         }
 
         ToolCallResponse::text(format!("✅ SUCCESS: Added {} observations", added))
@@ -577,7 +587,9 @@ impl<S: StorageBackend + ?Sized + Send + Sync + 'static> McpServer<S> {
             {
                 tracing::warn!("Failed to delete relations for {}: {}", name, e);
             }
-            if let Err(e) = self.storage.delete_entity(&name, &project.id).await {
+            // Under the entity lock. Without it, the save of a mutation that read the
+            // entity before this delete put the entity back.
+            if let Err(e) = self.dispatcher.delete_entity(&name, &project.id).await {
                 return ToolCallResponse::error(format!("Failed to delete entity: {}", e));
             }
             deleted += 1;
@@ -656,26 +668,15 @@ impl<S: StorageBackend + ?Sized + Send + Sync + 'static> McpServer<S> {
 
         let mut deleted = 0;
         for del in args.deletions {
-            let entity = match self.storage.get_entity(&del.entity_name, &project.id).await {
-                Ok(Some(e)) => e,
-                Ok(None) => {
-                    return ToolCallResponse::error(format!(
-                        "Entity not found: {}",
-                        del.entity_name
-                    ))
-                }
-                Err(e) => return ToolCallResponse::error(format!("Storage error: {}", e)),
+            let count = del.observations.len();
+            let mutation = EntityMutation {
+                remove_observations: del.observations,
+                ..EntityMutation::update(project.id.clone(), &del.entity_name)
             };
-
-            let mut updated = entity;
-            updated
-                .observations
-                .retain(|o| !del.observations.contains(&o.content));
-            deleted += del.observations.len();
-
-            if let Err(e) = self.storage.save_entity(&updated).await {
-                return ToolCallResponse::error(format!("Failed to save entity: {}", e));
+            if let Err(response) = self.update_entity(&mutation).await {
+                return response;
             }
+            deleted += count;
         }
 
         ToolCallResponse::text(format!("✅ SUCCESS: Deleted {} observations", deleted))
@@ -790,30 +791,15 @@ impl<S: StorageBackend + ?Sized + Send + Sync + 'static> McpServer<S> {
 
         let mut added = 0;
         for update in args.updates {
-            let entity = match self
-                .storage
-                .get_entity(&update.entity_name, &project.id)
-                .await
-            {
-                Ok(Some(e)) => e,
-                Ok(None) => {
-                    return ToolCallResponse::error(format!(
-                        "Entity not found: {}",
-                        update.entity_name
-                    ))
-                }
-                Err(e) => return ToolCallResponse::error(format!("Storage error: {}", e)),
+            let count = update.tags.len();
+            let mutation = EntityMutation {
+                add_tags: update.tags,
+                ..EntityMutation::update(project.id.clone(), &update.entity_name)
             };
-
-            let mut updated = entity;
-            for tag in &update.tags {
-                updated.add_tag(tag);
+            if let Err(response) = self.update_entity(&mutation).await {
+                return response;
             }
-            added += update.tags.len();
-
-            if let Err(e) = self.storage.save_entity(&updated).await {
-                return ToolCallResponse::error(format!("Failed to save entity: {}", e));
-            }
+            added += count;
         }
 
         ToolCallResponse::text(format!("✅ SUCCESS: Added {} tags", added))
@@ -847,28 +833,15 @@ impl<S: StorageBackend + ?Sized + Send + Sync + 'static> McpServer<S> {
 
         let mut removed = 0;
         for update in args.updates {
-            let entity = match self
-                .storage
-                .get_entity(&update.entity_name, &project.id)
-                .await
-            {
-                Ok(Some(e)) => e,
-                Ok(None) => {
-                    return ToolCallResponse::error(format!(
-                        "Entity not found: {}",
-                        update.entity_name
-                    ))
-                }
-                Err(e) => return ToolCallResponse::error(format!("Storage error: {}", e)),
+            let count = update.tags.len();
+            let mutation = EntityMutation {
+                remove_tags: update.tags,
+                ..EntityMutation::update(project.id.clone(), &update.entity_name)
             };
-
-            let mut updated = entity;
-            updated.tags.retain(|t| !update.tags.contains(t));
-            removed += update.tags.len();
-
-            if let Err(e) = self.storage.save_entity(&updated).await {
-                return ToolCallResponse::error(format!("Failed to save entity: {}", e));
+            if let Err(response) = self.update_entity(&mutation).await {
+                return response;
             }
+            removed += count;
         }
 
         ToolCallResponse::text(format!("✅ SUCCESS: Removed {} tags", removed))

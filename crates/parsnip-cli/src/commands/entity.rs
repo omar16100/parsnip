@@ -99,6 +99,31 @@ async fn get_project_id(project_name: &str, ctx: &AppContext) -> anyhow::Result<
     ctx.project_id(project_name).await
 }
 
+/// Print one note when the daemon cannot change an entity in one step.
+///
+/// A daemon with no `storage/v2` (older than 0.3.0) does not have
+/// `storage/mutate_entity`. The client then reads the entity and saves it in two requests,
+/// and a change of the same entity by a different client at the same time can be lost
+/// (30 parallel `entity observe` against a daemon of 0.2.0 kept 3 observations). The user
+/// must know that, so the note is on stderr and not only in the debug log.
+fn note_change_in_two_requests(ctx: &AppContext) {
+    #[cfg(feature = "remote")]
+    if let Some(remote) = &ctx.remote {
+        use parsnip_storage::remote::client::CAPABILITY_STORAGE_V2;
+        if !remote.has_capability(CAPABILITY_STORAGE_V2) {
+            tracing::info!("the daemon has no {CAPABILITY_STORAGE_V2}: read, then save");
+            errln!(
+                "The daemon is older than this client (it has no {CAPABILITY_STORAGE_V2}). \
+                 This change is a read and then a save in two requests: a change of the \
+                 same entity by a different client at the same time can be lost. Upgrade \
+                 parsnip on the daemon host."
+            );
+        }
+    }
+    #[cfg(not(feature = "remote"))]
+    let _ = ctx;
+}
+
 pub async fn run(args: &EntityArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Result<()> {
     tracing::debug!("Running entity command for project: {}", cli.project);
 
@@ -123,6 +148,7 @@ pub async fn run(args: &EntityArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
             mutation.add_observations = obs.clone();
             mutation.add_tags = tag.clone();
 
+            note_change_in_two_requests(ctx);
             match ctx.storage.mutate_entity(&mutation).await? {
                 EntityMutationOutcome::Created => {}
                 EntityMutationOutcome::AlreadyExists => {
@@ -257,6 +283,7 @@ pub async fn run(args: &EntityArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
             let mut mutation = EntityMutation::update(project_id, name);
             mutation.add_observations = vec![content.clone()];
 
+            note_change_in_two_requests(ctx);
             match ctx.storage.mutate_entity(&mutation).await? {
                 EntityMutationOutcome::Updated { .. } => {
                     tracing::info!("Added observation to entity: {}", name);
@@ -289,6 +316,7 @@ pub async fn run(args: &EntityArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
                 ..EntityMutation::update(project_id, name)
             };
 
+            note_change_in_two_requests(ctx);
             match ctx.storage.mutate_entity(&mutation).await? {
                 EntityMutationOutcome::Updated {
                     changes,
