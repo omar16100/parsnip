@@ -481,3 +481,111 @@ fn f5_closed_stderr_does_not_stop_the_program() {
         );
     }
 }
+
+// ── F6: a daemon that is older than the client ─────────────────────────────────
+
+const OLDER_DAEMON_NOTE: &str = "The daemon is older than this client";
+
+/// A fake daemon with the given capabilities that answers each search with no result.
+fn search_daemon(capabilities: &[&str]) -> FakeDaemon {
+    FakeDaemon::start(capabilities, None, |method, _| match method {
+        "search/query" => serde_json::json!({"entities": []}),
+        _ => serde_json::Value::Null,
+    })
+}
+
+/// The modes of the `search/query` requests that the fake daemon got.
+fn requested_modes(daemon: &FakeDaemon) -> Vec<String> {
+    daemon
+        .requests()
+        .iter()
+        .filter(|r| r.rpc_method.as_deref() == Some("search/query"))
+        .map(|r| {
+            r.params["query"]["mode"]
+                .as_str()
+                .unwrap_or("?")
+                .to_string()
+        })
+        .collect()
+}
+
+/// A daemon of 0.2.0 runs `hybrid` as its old full-text search: a part of a word gives
+/// no result and some query texts are errors. Its users had `exact` as the default.
+#[test]
+fn f6_search_with_no_mode_uses_exact_on_an_older_daemon() {
+    let old = search_daemon(&["storage/v1", "search/v1"]);
+
+    let result = finish(remote(&old.url).args(["search", "learn", "--all-projects"]));
+    assert_exit(&result, 0);
+    assert_eq!(requested_modes(&old), ["exact"]);
+    assert_eq!(
+        result.stderr.matches(OLDER_DAEMON_NOTE).count(),
+        1,
+        "one note on stderr: {}",
+        result.stderr
+    );
+    assert!(result.stderr.contains("--mode exact"), "{}", result.stderr);
+    assert_eq!(result.stdout, "No results found in all projects\n");
+}
+
+#[test]
+fn f6_explicit_mode_goes_to_an_older_daemon_with_no_note() {
+    for (args, mode) in [
+        (vec!["--mode", "hybrid"], "hybrid"),
+        (vec!["--mode", "fulltext"], "fulltext"),
+        (vec!["--mode", "exact"], "exact"),
+        (vec!["--fuzzy"], "fuzzy"),
+    ] {
+        let old = search_daemon(&["storage/v1", "search/v1"]);
+        let result = finish(
+            remote(&old.url)
+                .args(["search", "learn", "--all-projects"])
+                .args(&args),
+        );
+        assert_exit(&result, 0);
+        assert_eq!(requested_modes(&old), [mode], "{args:?}");
+        assert!(
+            !result.stderr.contains(OLDER_DAEMON_NOTE),
+            "{args:?}: {}",
+            result.stderr
+        );
+    }
+}
+
+#[test]
+fn f6_search_with_no_mode_uses_hybrid_on_a_current_daemon() {
+    let current = search_daemon(&["storage/v1", "search/v1", "search/v2"]);
+    let result = finish(remote(&current.url).args(["search", "learn", "--all-projects"]));
+    assert_exit(&result, 0);
+    assert_eq!(requested_modes(&current), ["hybrid"]);
+    assert_eq!(result.stderr, "");
+}
+
+#[test]
+fn f6_real_daemon_has_the_capability_search_v2() {
+    let dir = TempDir::new().unwrap();
+    add_note(dir.path(), "relearning", "notes about memory");
+    let daemon = start_daemon(dir.path(), None);
+
+    let health = Command::new("curl")
+        .args(["-s", "-m", "5", "--noproxy", "*"])
+        .arg(format!("{}/health", daemon.url))
+        .output()
+        .unwrap();
+    let health: serde_json::Value = serde_json::from_slice(&health.stdout).unwrap();
+    let capabilities: Vec<&str> = health["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap())
+        .collect();
+    assert!(capabilities.contains(&"search/v2"), "{capabilities:?}");
+    assert!(capabilities.contains(&"search/v1"), "{capabilities:?}");
+    assert!(capabilities.contains(&"storage/v1"), "{capabilities:?}");
+
+    // The default mode against it is hybrid: a part of a word gives a result, no note.
+    let result = finish(remote(&daemon.url).args(["search", "learn"]));
+    assert_exit(&result, 0);
+    assert!(result.stdout.contains("relearning"), "{}", result.stdout);
+    assert_eq!(result.stderr, "");
+}

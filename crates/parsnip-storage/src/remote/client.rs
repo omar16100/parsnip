@@ -380,9 +380,14 @@ impl RpcTransport for HttpTransport {
     }
 }
 
+/// The capability of a daemon whose `search/query` has the search of 0.3.0.
+pub const CAPABILITY_SEARCH_V2: &str = "search/v2";
+
 /// A [`StorageBackend`] backed by a remote daemon.
 pub struct RemoteStorage {
     transport: Arc<dyn RpcTransport>,
+    /// The capabilities in the `/health` answer of the daemon.
+    capabilities: Vec<String>,
 }
 
 impl RemoteStorage {
@@ -435,12 +440,33 @@ impl RemoteStorage {
         tracing::debug!(url = base_url, ?capabilities, "connected to parsnip daemon");
         Ok(Self {
             transport: Arc::new(transport),
+            capabilities,
         })
     }
 
     /// Build over an arbitrary transport. Used by tests to bypass HTTP.
+    ///
+    /// The transport goes to a dispatcher of this version, so the storage has all
+    /// capabilities that this client knows.
     pub fn with_transport(transport: Arc<dyn RpcTransport>) -> Self {
-        Self { transport }
+        Self::with_transport_and_capabilities(transport, &["storage/v1", CAPABILITY_SEARCH_V2])
+    }
+
+    /// Build over an arbitrary transport, as a daemon with these capabilities.
+    pub fn with_transport_and_capabilities(
+        transport: Arc<dyn RpcTransport>,
+        capabilities: &[&str],
+    ) -> Self {
+        Self {
+            transport,
+            capabilities: capabilities.iter().map(|c| c.to_string()).collect(),
+        }
+    }
+
+    /// True when the daemon has this capability in its `/health` answer. A daemon that
+    /// is older than the client does not have the newer ones.
+    pub fn has_capability(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|c| c == capability)
     }
 
     /// Run a search on the daemon rather than pulling the corpus to search it locally.

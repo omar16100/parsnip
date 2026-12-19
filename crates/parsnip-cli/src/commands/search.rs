@@ -65,10 +65,12 @@ pub struct SearchArgs {
     pub tag: Vec<String>,
 
     /// Search mode. hybrid: the full-text hits in rank order, then the other exact matches
+    /// [default: hybrid; exact for a daemon that is older than 0.3.0]
     // The default of the CLI is hybrid. `SearchMode::default()` in parsnip-core stays
     // exact, because MCP clients that send no mode must get the results that they got.
-    #[arg(long, value_enum, default_value_t = ModeArg::Hybrid)]
-    pub mode: ModeArg,
+    // An `Option`, so that the command knows if the user gave the flag.
+    #[arg(long, value_enum)]
+    pub mode: Option<ModeArg>,
 
     /// Limit results
     #[arg(short, long, default_value = "100")]
@@ -105,7 +107,10 @@ pub async fn run(args: &SearchArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
     }
 
     // Set search mode
-    query = query.with_mode(args.mode.into());
+    query = query.with_mode(match args.mode {
+        Some(mode) => mode.into(),
+        None => default_mode(args, ctx),
+    });
 
     if args.fuzzy {
         query = query
@@ -149,6 +154,34 @@ pub async fn run(args: &SearchArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
     let results = parsnip_search::run_search(&query, &entities).await?;
 
     render_results(&results, args, cli, ctx, scope).await
+}
+
+/// The mode of a search with no `--mode`: `hybrid`.
+///
+/// The exception is a daemon that is older than this client (no `search/v2` in its
+/// capabilities). Its `hybrid` is the full-text search of 0.2.0: a part of a word gives no
+/// result, and some query texts are errors. For such a daemon the default is `exact`, as
+/// it was in 0.2.0, with one note on stderr.
+fn default_mode(args: &SearchArgs, ctx: &AppContext) -> SearchMode {
+    #[cfg(feature = "remote")]
+    if let Some(remote) = &ctx.remote {
+        use parsnip_storage::remote::client::CAPABILITY_SEARCH_V2;
+        // `--fuzzy` selects the mode after this function, so there is no note for it.
+        if !remote.has_capability(CAPABILITY_SEARCH_V2) {
+            if !args.fuzzy {
+                tracing::info!("the daemon has no {CAPABILITY_SEARCH_V2}: default mode exact");
+                crate::out::errln!(
+                    "The daemon is older than this client (it has no {CAPABILITY_SEARCH_V2}). \
+                     This search uses --mode exact. Upgrade parsnip on the daemon host, or \
+                     give --mode."
+                );
+            }
+            return SearchMode::Exact;
+        }
+    }
+    #[cfg(not(feature = "remote"))]
+    let _ = (args, ctx);
+    SearchMode::Hybrid
 }
 
 /// Render search results.
