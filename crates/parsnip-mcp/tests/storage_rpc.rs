@@ -599,9 +599,22 @@ async fn fallback_token_is_tried_once_after_a_rejection() {
         .is_some());
 }
 
+/// The request that gets HTTP 401 goes out a second time with the fallback token. The
+/// daemon did not run it the first time, so the change is applied one time.
+///
+/// The first call is a write that is not safe to repeat: a mutation that adds an
+/// observation. If the daemon ran it two times, the entity has the observation two times.
 #[tokio::test]
 async fn first_call_with_a_stale_token_is_a_write_and_is_applied_one_time() {
+    use parsnip_storage::{EntityMutation, EntityMutationOutcome};
+
     let (base, backend) = spawn_daemon(Some("correct-token".into())).await;
+    let project = backend.get_or_create_project("default").await.unwrap();
+    backend
+        .save_entity(&Entity::new(project.id.clone(), "x", "note"))
+        .await
+        .unwrap();
+
     let remote = RemoteStorage::connect_with_fallback(
         &base,
         Some("stale-token".into()),
@@ -609,10 +622,33 @@ async fn first_call_with_a_stale_token_is_a_write_and_is_applied_one_time() {
     )
     .await
     .unwrap();
+    assert!(remote.has_capability("storage/v2"));
 
-    remote.get_or_create_project("made_once").await.unwrap();
-    let projects = backend.get_all_projects().await.unwrap();
-    assert_eq!(projects.len(), 1, "{projects:?}");
+    // The first authenticated call of this client: 401, then the retry.
+    let mut add_once = EntityMutation::update(project.id.clone(), "x");
+    add_once.add_observations = vec!["added one time".into()];
+    assert_eq!(
+        remote.mutate_entity(&add_once).await.unwrap(),
+        EntityMutationOutcome::Updated {
+            changes: vec!["added observation: added one time".into()],
+            missing_tags: vec![],
+        }
+    );
+
+    let stored = backend.get_entity("x", &project.id).await.unwrap().unwrap();
+    let observations: Vec<&str> = stored
+        .observations
+        .iter()
+        .map(|o| o.content.as_str())
+        .collect();
+    assert_eq!(observations, ["added one time"]);
+
+    // A second mutation has no refusal and no retry: the client kept the token.
+    let mut add_second = EntityMutation::update(project.id.clone(), "x");
+    add_second.add_observations = vec!["second".into()];
+    remote.mutate_entity(&add_second).await.unwrap();
+    let stored = backend.get_entity("x", &project.id).await.unwrap().unwrap();
+    assert_eq!(stored.observations.len(), 2);
 }
 
 #[tokio::test]
