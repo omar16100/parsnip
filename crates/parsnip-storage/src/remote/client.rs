@@ -112,7 +112,22 @@ pub struct HttpTransport {
     auth_token: RwLock<Option<String>>,
     /// A second token for one retry after HTTP 401. See [`Self::with_fallback_token`].
     fallback_token: Mutex<Option<String>>,
+    /// More text for the message when the daemon refuses the token.
+    rejected_token_note: Option<String>,
     next_id: AtomicU64,
+}
+
+/// The tokens for a connection to a daemon. See [`RemoteStorage::connect_with_options`].
+// No `Debug`: a value of this type holds the token.
+#[derive(Default)]
+pub struct ConnectOptions {
+    /// The token for the requests. `None` sends no token.
+    pub auth_token: Option<String>,
+    /// A second token for one retry. See [`HttpTransport::with_fallback_token`].
+    pub fallback_token: Option<String>,
+    /// More text for the message when the daemon refuses the token, for example the
+    /// reason that a configured token was not sent.
+    pub rejected_token_note: Option<String>,
 }
 
 impl HttpTransport {
@@ -134,10 +149,16 @@ impl HttpTransport {
 
         // No redirects: the daemon never issues one, and reqwest keeps the Authorization
         // header across a same-host redirect even when it downgrades https to http.
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::none());
+        // A daemon on this machine is reached directly. With `HTTP_PROXY` in the
+        // environment the request, and its token, went to the proxy.
+        if is_loopback_url(base) {
+            builder = builder.no_proxy();
+        }
+        let client = builder
             .build()
             .map_err(|e| StorageError::Remote(format!("could not build HTTP client: {e}")))?;
 
@@ -148,6 +169,7 @@ impl HttpTransport {
             health_url: format!("{base}/health"),
             auth_token: RwLock::new(auth_token),
             fallback_token: Mutex::new(None),
+            rejected_token_note: None,
             next_id: AtomicU64::new(1),
         })
     }
@@ -183,6 +205,20 @@ impl HttpTransport {
             *slot = usable;
         }
         self
+    }
+
+    /// Add text to the message for a token that the daemon refuses.
+    pub fn with_rejected_token_note(mut self, note: Option<String>) -> Self {
+        self.rejected_token_note = note;
+        self
+    }
+
+    /// The error for HTTP 401.
+    fn token_rejected(&self) -> StorageError {
+        StorageError::Remote(match &self.rejected_token_note {
+            Some(note) => format!("{TOKEN_REJECTED}. {note}"),
+            None => TOKEN_REJECTED.to_string(),
+        })
     }
 
     /// True when a fallback token is ready for a retry.
@@ -328,7 +364,7 @@ impl RpcTransport for HttpTransport {
                 // HTTP 401 means that the daemon did not run the request, so a second try
                 // cannot apply a change two times.
                 let Some(retry_token) = self.token_for_retry(token.as_deref()) else {
-                    return Err(StorageError::Remote(TOKEN_REJECTED.to_string()));
+                    return Err(self.token_rejected());
                 };
                 tracing::info!(
                     method,
@@ -337,9 +373,7 @@ impl RpcTransport for HttpTransport {
                 match self.send_once(method, &params, Some(&retry_token)).await {
                     Ok(value) => Ok(value),
                     Err(CallFailure::Other(error)) => Err(error),
-                    Err(CallFailure::Unauthorized) => {
-                        Err(StorageError::Remote(TOKEN_REJECTED.to_string()))
-                    }
+                    Err(CallFailure::Unauthorized) => Err(self.token_rejected()),
                 }
             }
         }
@@ -365,8 +399,25 @@ impl RemoteStorage {
         auth_token: Option<String>,
         fallback_token: Option<String>,
     ) -> StorageResult<Self> {
-        let transport =
-            HttpTransport::new(base_url, auth_token)?.with_fallback_token(fallback_token);
+        Self::connect_with_options(
+            base_url,
+            ConnectOptions {
+                auth_token,
+                fallback_token,
+                rejected_token_note: None,
+            },
+        )
+        .await
+    }
+
+    /// Connect as [`Self::connect`] does, with all token options.
+    pub async fn connect_with_options(
+        base_url: &str,
+        options: ConnectOptions,
+    ) -> StorageResult<Self> {
+        let transport = HttpTransport::new(base_url, options.auth_token)?
+            .with_fallback_token(options.fallback_token)
+            .with_rejected_token_note(options.rejected_token_note);
 
         let capabilities = transport.fetch_capabilities().await?;
         if !capabilities.iter().any(|c| c == "storage/v1") {
@@ -859,5 +910,21 @@ mod tests {
         let t = transport("http://127.0.0.1:1", Some("only"), None);
         assert_eq!(t.token_for_retry(Some("only")), None);
         assert_eq!(t.current_token().as_deref(), Some("only"));
+    }
+
+    #[test]
+    fn rejection_message_has_the_note_when_there_is_one() {
+        let plain = transport("http://127.0.0.1:1", Some("a"), None);
+        assert_eq!(
+            plain.token_rejected().to_string(),
+            format!("Remote error: {TOKEN_REJECTED}")
+        );
+
+        let with_note = HttpTransport::new("http://192.0.2.10:1", None)
+            .unwrap()
+            .with_rejected_token_note(Some("The token file is not used.".to_string()));
+        let text = with_note.token_rejected().to_string();
+        assert!(text.contains("rejected the token"), "{text}");
+        assert!(text.ends_with("The token file is not used."), "{text}");
     }
 }

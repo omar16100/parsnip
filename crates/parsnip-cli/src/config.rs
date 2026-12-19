@@ -50,7 +50,8 @@ pub struct Config {
     pub server_url: Option<String>,
 
     /// Path of a file that has the token for the daemon. A client reads it when there is
-    /// no `--auth-token`, no `PARSNIP_AUTH_TOKEN` and no `PARSNIP_AUTH_TOKEN_FILE`.
+    /// no `--auth-token`, no `PARSNIP_AUTH_TOKEN` and no `PARSNIP_AUTH_TOKEN_FILE`, and
+    /// only for a server on this machine (a loopback URL).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_token_file: Option<PathBuf>,
 }

@@ -1,0 +1,165 @@
+//! Tests for the corrections after the code reviews of the agent CLI changes (F1 to F10).
+//!
+//! As in `agent_usability.rs`, each test starts the real binary and examines the exit code
+//! and the two streams. The plan is in `docs/19122026_agent_cli_defects_plan.md`.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use tempfile::TempDir;
+
+mod common;
+
+use common::{finish, remote, start_daemon, stdout_of, FakeDaemon, Finished};
+
+/// A token file in `dir`.
+fn token_file(dir: &Path, name: &str, content: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, content).unwrap();
+    path
+}
+
+/// Set each proxy variable of the command to `proxy_url`.
+fn with_proxy(cmd: &mut Command, proxy_url: &str) {
+    for name in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+        cmd.env(name, proxy_url);
+    }
+}
+
+fn assert_exit(result: &Finished, code: i32) {
+    assert_eq!(
+        result.code,
+        Some(code),
+        "stdout: {}\nstderr: {}",
+        result.stdout,
+        result.stderr
+    );
+}
+
+// ── F1: a token file is only for a loopback server ─────────────────────────────
+
+const FILE_TOKEN: &str = "local-daemon-secret";
+/// An address of the TEST-NET-1 range. No host has it. The client reaches the fake daemon
+/// because the fake is its proxy.
+const OTHER_HOST_URL: &str = "http://192.0.2.10:8787";
+
+#[test]
+fn f1_token_file_does_not_go_to_a_server_that_is_not_loopback() {
+    let dir = TempDir::new().unwrap();
+    let file = token_file(dir.path(), "token", FILE_TOKEN);
+    let home = dir.path().join("config-home");
+    std::fs::create_dir_all(home.join("parsnip")).unwrap();
+    std::fs::write(
+        home.join("parsnip").join("config.toml"),
+        format!("auth_token_file = {:?}\n", file.display().to_string()),
+    )
+    .unwrap();
+
+    for use_variable in [true, false] {
+        let fake = FakeDaemon::start(
+            &["storage/v1", "search/v1"],
+            Some("its-own-token"),
+            |_, _| serde_json::Value::Null,
+        );
+        let mut cmd = remote(OTHER_HOST_URL);
+        with_proxy(&mut cmd, &fake.url);
+        if use_variable {
+            cmd.env("PARSNIP_AUTH_TOKEN_FILE", &file);
+        } else {
+            cmd.env("XDG_CONFIG_HOME", &home);
+        }
+        let result = finish(cmd.args(["entity", "list"]));
+
+        let requests = fake.requests();
+        assert!(
+            requests.iter().any(|r| r.target.contains("192.0.2.10")),
+            "the fake must get the requests for the other host: {requests:?}"
+        );
+        for request in &requests {
+            assert_eq!(
+                request.authorization, None,
+                "no token must go to a server that is not loopback: {request:?}"
+            );
+        }
+
+        assert_exit(&result, 1);
+        assert!(
+            result.stderr.contains("rejected the token"),
+            "{}",
+            result.stderr
+        );
+        assert!(
+            result.stderr.contains("only for a loopback server"),
+            "{}",
+            result.stderr
+        );
+        assert!(
+            result.stderr.contains("--auth-token") && result.stderr.contains("PARSNIP_AUTH_TOKEN"),
+            "{}",
+            result.stderr
+        );
+        assert!(!result.stderr.contains(FILE_TOKEN), "{}", result.stderr);
+    }
+}
+
+#[test]
+fn f1_flag_and_variable_tokens_go_to_a_server_that_is_not_loopback() {
+    let dir = TempDir::new().unwrap();
+    let file = token_file(dir.path(), "token", FILE_TOKEN);
+
+    for use_flag in [true, false] {
+        let fake = FakeDaemon::start(
+            &["storage/v1", "search/v1"],
+            Some("its-own-token"),
+            |_, _| serde_json::Value::Null,
+        );
+        let mut cmd = remote(OTHER_HOST_URL);
+        with_proxy(&mut cmd, &fake.url);
+        cmd.env("PARSNIP_AUTH_TOKEN_FILE", &file);
+        if use_flag {
+            cmd.args(["--auth-token", "wrong-for-this-host"]);
+        } else {
+            cmd.env("PARSNIP_AUTH_TOKEN", "wrong-for-this-host");
+        }
+        let result = finish(cmd.args(["entity", "list"]));
+        assert_exit(&result, 1);
+
+        // The explicit token goes out one time. The file token never goes out: there is
+        // no second try for this host.
+        let sent: Vec<String> = fake
+            .requests()
+            .into_iter()
+            .filter_map(|r| r.authorization)
+            .collect();
+        assert_eq!(sent, ["Bearer wrong-for-this-host"], "use_flag={use_flag}");
+        assert_eq!(fake.refusals(), 1);
+    }
+}
+
+#[test]
+fn f1_loopback_daemon_is_reached_with_no_proxy() {
+    let dir = TempDir::new().unwrap();
+    let file = token_file(dir.path(), "token", "right-token");
+    let daemon = start_daemon(dir.path(), Some("right-token"));
+    let proxy = FakeDaemon::start_silent();
+
+    let mut cmd = remote(&daemon.url);
+    with_proxy(&mut cmd, &proxy.url);
+    cmd.env("PARSNIP_AUTH_TOKEN_FILE", &file);
+    let listed = stdout_of(cmd.args(["entity", "list"]));
+    assert!(listed.contains("No entities found"), "{listed}");
+
+    // A write, and the retry path with a stale token, also do not use the proxy.
+    let mut cmd = remote(&daemon.url);
+    with_proxy(&mut cmd, &proxy.url);
+    cmd.env("PARSNIP_AUTH_TOKEN", "stale-token")
+        .env("PARSNIP_AUTH_TOKEN_FILE", &file);
+    stdout_of(cmd.args(["entity", "add", "x", "--type", "note"]));
+
+    assert_eq!(
+        proxy.connections(),
+        0,
+        "the proxy got a request for the loopback daemon: {:?}",
+        proxy.requests()
+    );
+}

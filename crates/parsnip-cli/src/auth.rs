@@ -10,6 +10,10 @@
 //! A process that a coding agent starts frequently has no `PARSNIP_AUTH_TOKEN`, or has a
 //! stale one. The file sources let such a client use a daemon that needs a token.
 //!
+//! The file sources are only for a daemon on this machine (a loopback URL). The file has
+//! the secret of the local daemon. A client with `--server http://other-host:8787` must
+//! not send that secret to the other host, so for such a URL the file is not read at all.
+//!
 //! The server role (`serve --transport sse`) does not use this module. It takes its token
 //! only from the flag or from the variable.
 
@@ -42,11 +46,19 @@ pub struct ClientToken {
     pub token: Option<String>,
     /// A second token for one retry after the daemon refuses `token`.
     pub fallback: Option<String>,
+    /// More text for the message when the daemon refuses the token: the reason that a
+    /// configured token file was not used.
+    pub rejected_token_note: Option<String>,
 }
 
 #[cfg(feature = "remote")]
 impl TokenSources {
     /// Select the token for a connection to the daemon at `server_url`.
+    ///
+    /// A token file is used only when the host of `server_url` is this machine
+    /// (`127.0.0.1`, `::1` or `localhost`). For a different host the file is not read, no
+    /// file token is sent, and the result has a note for the message that the user gets
+    /// when the daemon refuses the request.
     ///
     /// A token file that is empty or that cannot be read is an error only when the file
     /// is the selected source.
@@ -54,11 +66,21 @@ impl TokenSources {
     /// The fallback is set only when all of these conditions are true:
     /// - the token came from `PARSNIP_AUTH_TOKEN` (a token from the flag is the explicit
     ///   decision of the user, so there is no second try)
-    /// - the host of `server_url` is this machine (the file has the secret of the local
-    ///   daemon, and that secret must not go to a different host)
+    /// - the host of `server_url` is this machine
     /// - a token file source gives a different token
     pub fn resolve(&self, server_url: &str) -> anyhow::Result<ClientToken> {
+        let loopback = parsnip_storage::remote::client::is_loopback_url(server_url);
         let file = self.file_source();
+        // The text for a refusal, when a token file is configured and is not used.
+        let file_not_used = || {
+            file.filter(|_| !loopback).map(|(_, source)| {
+                format!(
+                    "The token file ({source}) is used only for a loopback server \
+                     (127.0.0.1, ::1 or localhost). For this server, give --auth-token or \
+                     PARSNIP_AUTH_TOKEN."
+                )
+            })
+        };
 
         if let Some(explicit) = &self.explicit {
             if !self.explicit_from_env {
@@ -66,17 +88,24 @@ impl TokenSources {
                 return Ok(ClientToken {
                     token: Some(explicit.clone()),
                     fallback: None,
+                    rejected_token_note: None,
                 });
             }
             if !explicit.trim().is_empty() {
-                let fallback = self.fallback_for(explicit, server_url, file);
+                let fallback = if loopback {
+                    self.fallback_for(explicit, file)
+                } else {
+                    None
+                };
                 tracing::debug!(
                     has_fallback = fallback.is_some(),
+                    loopback,
                     "client token source: PARSNIP_AUTH_TOKEN"
                 );
                 return Ok(ClientToken {
                     token: Some(explicit.clone()),
                     fallback,
+                    rejected_token_note: file_not_used(),
                 });
             }
             // An empty variable cannot be a token (the daemon refuses an empty token), so
@@ -85,12 +114,25 @@ impl TokenSources {
         }
 
         match file {
-            Some((path, source)) => {
+            Some((path, source)) if loopback => {
                 let token = read_token_file(path, source)?;
                 tracing::debug!(source, "client token source: token file");
                 Ok(ClientToken {
                     token: Some(token),
                     fallback: None,
+                    rejected_token_note: None,
+                })
+            }
+            Some((_, source)) => {
+                tracing::debug!(
+                    source,
+                    "client token source: none. The token file is not used: the daemon is \
+                     not on a loopback address"
+                );
+                Ok(ClientToken {
+                    token: None,
+                    fallback: None,
+                    rejected_token_note: file_not_used(),
                 })
             }
             None => {
@@ -110,17 +152,10 @@ impl TokenSources {
             .map(|path| (path, "config key auth_token_file"))
     }
 
-    fn fallback_for(
-        &self,
-        explicit: &str,
-        server_url: &str,
-        file: Option<(&Path, &'static str)>,
-    ) -> Option<String> {
+    /// The token of the file, when it can be a second try for `explicit`. The caller
+    /// calls this only for a loopback server.
+    fn fallback_for(&self, explicit: &str, file: Option<(&Path, &'static str)>) -> Option<String> {
         let (path, source) = file?;
-        if !parsnip_storage::remote::client::is_loopback_url(server_url) {
-            tracing::debug!("no fallback token: the daemon is not on a loopback address");
-            return None;
-        }
         match read_token_file(path, source) {
             Ok(token) if token != explicit => Some(token),
             Ok(_) => None,
@@ -240,6 +275,64 @@ mod tests {
         let resolved = sources.resolve(OTHER_HOST).unwrap();
         assert_eq!(resolved.token.as_deref(), Some("env-token"));
         assert_eq!(resolved.fallback, None);
+        assert!(resolved.rejected_token_note.is_some());
+    }
+
+    /// With no flag and no variable, the file token was the first token for each host.
+    #[test]
+    fn file_token_is_not_the_first_token_for_a_different_host() {
+        let dir = tempfile::TempDir::new().unwrap();
+        for sources in [
+            TokenSources {
+                env_file: Some(token_file(&dir, "env", "file-token")),
+                ..Default::default()
+            },
+            TokenSources {
+                config_file: Some(token_file(&dir, "config", "config-token")),
+                ..Default::default()
+            },
+            TokenSources {
+                env_file: Some(token_file(&dir, "env2", "file-token")),
+                ..from_env("")
+            },
+        ] {
+            for url in [
+                OTHER_HOST,
+                "http://example.com",
+                "https://daemon.example.com:443",
+            ] {
+                let resolved = sources.resolve(url).unwrap();
+                assert_eq!(resolved.token, None, "{url}");
+                assert_eq!(resolved.fallback, None, "{url}");
+                let note = resolved
+                    .rejected_token_note
+                    .expect("a note for the refusal");
+                assert!(note.contains("only for a loopback server"), "{note}");
+                assert!(note.contains("--auth-token"), "{note}");
+                assert!(note.contains("PARSNIP_AUTH_TOKEN"), "{note}");
+                assert!(!note.contains("file-token"), "{note}");
+            }
+        }
+    }
+
+    /// The file is not read for a different host, so a bad file is not an error there.
+    #[test]
+    fn bad_file_is_not_an_error_for_a_different_host() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let sources = TokenSources {
+            env_file: Some(dir.path().join("no-such-file")),
+            ..Default::default()
+        };
+        let resolved = sources.resolve(OTHER_HOST).unwrap();
+        assert_eq!(resolved.token, None);
+        assert!(sources.resolve(LOOPBACK).is_err());
+    }
+
+    #[test]
+    fn flag_token_goes_to_each_host_with_no_note() {
+        let resolved = from_flag("flag-token").resolve(OTHER_HOST).unwrap();
+        assert_eq!(resolved.token.as_deref(), Some("flag-token"));
+        assert_eq!(resolved.rejected_token_note, None);
     }
 
     #[test]
@@ -276,15 +369,16 @@ mod tests {
             config_file: Some(token_file(&dir, "config", "config-file-token")),
             ..Default::default()
         };
-        let resolved = sources.resolve(OTHER_HOST).unwrap();
+        let resolved = sources.resolve(LOOPBACK).unwrap();
         assert_eq!(resolved.token.as_deref(), Some("env-file-token"));
         assert_eq!(resolved.fallback, None);
+        assert_eq!(resolved.rejected_token_note, None);
 
         let config_only = TokenSources {
             config_file: Some(token_file(&dir, "config2", "config-file-token\n")),
             ..Default::default()
         };
-        let resolved = config_only.resolve(OTHER_HOST).unwrap();
+        let resolved = config_only.resolve("http://localhost:8787").unwrap();
         assert_eq!(resolved.token.as_deref(), Some("config-file-token"));
     }
 
@@ -295,7 +389,7 @@ mod tests {
             env_file: Some(token_file(&dir, "env", "file-token")),
             ..from_env("  ")
         };
-        let resolved = sources.resolve(OTHER_HOST).unwrap();
+        let resolved = sources.resolve(LOOPBACK).unwrap();
         assert_eq!(resolved.token.as_deref(), Some("file-token"));
 
         let resolved = from_env("").resolve(LOOPBACK).unwrap();

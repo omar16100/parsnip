@@ -2,8 +2,8 @@
 //!
 //! Each `parsnip` process that a test starts is isolated from the machine of the developer:
 //!
-//! - `PARSNIP_SERVER`, `PARSNIP_AUTH_TOKEN`, `PARSNIP_AUTH_TOKEN_FILE` and `RUST_LOG` are
-//!   removed from the environment.
+//! - `PARSNIP_SERVER`, `PARSNIP_AUTH_TOKEN`, `PARSNIP_AUTH_TOKEN_FILE`, `RUST_LOG` and the
+//!   proxy variables are removed from the environment.
 //! - `XDG_CONFIG_HOME` points to an empty test directory, so `~/.parsnip/config.toml` is
 //!   not read.
 //! - `--data-dir` points to a test directory, so the real database is not opened.
@@ -62,6 +62,18 @@ pub fn unused_data_dir() -> PathBuf {
     scratch_root().join("unused-data")
 }
 
+/// The environment variables from which the HTTP client reads a proxy.
+pub const PROXY_VARIABLES: [&str; 8] = [
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+];
+
 /// The `parsnip` binary with the isolated environment and no arguments.
 pub fn parsnip() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_parsnip"));
@@ -70,6 +82,10 @@ pub fn parsnip() -> Command {
         .env_remove("PARSNIP_AUTH_TOKEN_FILE")
         .env_remove("RUST_LOG")
         .env("XDG_CONFIG_HOME", empty_config_home());
+    // A proxy of the developer machine must not get the requests of a test.
+    for name in PROXY_VARIABLES {
+        cmd.env_remove(name);
+    }
     cmd
 }
 
@@ -179,4 +195,221 @@ pub fn start_daemon(data_dir: &Path, token: Option<&str>) -> Daemon {
         }
     }
     panic!("daemon kept losing the port race. Last stderr:\n{last_log}");
+}
+
+// ── A fake daemon ───────────────────────────────────────────────────────────────
+
+/// One HTTP request that the fake daemon got.
+#[derive(Debug, Clone)]
+pub struct RecordedRequest {
+    /// The request target: a path, or a full URL when the client uses the fake as a proxy.
+    pub target: String,
+    /// The value of the `Authorization` header.
+    pub authorization: Option<String>,
+    /// The JSON-RPC method of a `/message` request.
+    pub rpc_method: Option<String>,
+    /// The JSON-RPC parameters of a `/message` request.
+    pub params: serde_json::Value,
+    /// The HTTP status of the answer.
+    pub status: u16,
+}
+
+type RpcHandler = Box<dyn Fn(&str, &serde_json::Value) -> serde_json::Value + Send>;
+
+/// A small HTTP server on a loopback port that answers as a daemon does. It records each
+/// request, so a test can examine the token, the JSON-RPC methods and the number of
+/// refusals. It can also be the `HTTP_PROXY` of a client: then the request target is a full
+/// URL and the fake answers for that host.
+pub struct FakeDaemon {
+    pub url: String,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<RecordedRequest>>>,
+    connections: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FakeDaemon {
+    /// Start a fake daemon.
+    ///
+    /// - `capabilities`: the list in the `/health` answer.
+    /// - `required_token`: when set, a `/message` request with a different token gets
+    ///   HTTP 401.
+    /// - `handler`: gives the JSON-RPC result for a method and its parameters.
+    pub fn start(
+        capabilities: &[&str],
+        required_token: Option<&str>,
+        handler: impl Fn(&str, &serde_json::Value) -> serde_json::Value + Send + 'static,
+    ) -> Self {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake daemon");
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let connections = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let health = serde_json::json!({
+            "status": "ok",
+            "version": "fake",
+            "capabilities": capabilities,
+        })
+        .to_string();
+        let required = required_token.map(|t| format!("Bearer {t}"));
+        let handler: RpcHandler = Box::new(handler);
+
+        let thread = {
+            let (requests, connections, stop) =
+                (requests.clone(), connections.clone(), stop.clone());
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(stream) = stream else { continue };
+                    connections.fetch_add(1, Ordering::SeqCst);
+                    if let Some(recorded) = answer(stream, &health, required.as_deref(), &handler) {
+                        requests.lock().unwrap().push(recorded);
+                    }
+                }
+            })
+        };
+
+        Self {
+            url,
+            requests,
+            connections,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// A listener that accepts a connection, counts it and closes it with no answer.
+    pub fn start_silent() -> Self {
+        Self::start(&[], None, |_, _| serde_json::Value::Null)
+    }
+
+    /// All requests so far.
+    pub fn requests(&self) -> Vec<RecordedRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    /// The JSON-RPC methods of the `/message` requests that the fake accepted.
+    pub fn accepted_methods(&self) -> Vec<String> {
+        self.requests()
+            .into_iter()
+            .filter(|r| r.status == 200)
+            .filter_map(|r| r.rpc_method)
+            .collect()
+    }
+
+    /// The number of answers with HTTP 401.
+    pub fn refusals(&self) -> usize {
+        self.requests().iter().filter(|r| r.status == 401).count()
+    }
+
+    /// The number of TCP connections that the fake accepted.
+    pub fn connections(&self) -> usize {
+        self.connections.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for FakeDaemon {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        // One connection wakes the accept loop, so that it sees the stop flag.
+        let _ = std::net::TcpStream::connect(self.url.trim_start_matches("http://"));
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Read one HTTP request from the stream and write the answer.
+fn answer(
+    mut stream: std::net::TcpStream,
+    health: &str,
+    required_authorization: Option<&str>,
+    handler: &RpcHandler,
+) -> Option<RecordedRequest> {
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    let mut reader = BufReader::new(stream.try_clone().ok()?);
+
+    let mut request_line = String::new();
+    reader.read_line(&mut request_line).ok()?;
+    let target = request_line.split_whitespace().nth(1)?.to_string();
+
+    let mut authorization = None;
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).ok()? == 0 || line.trim().is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            match name.trim().to_ascii_lowercase().as_str() {
+                "authorization" => authorization = Some(value.trim().to_string()),
+                "content-length" => content_length = value.trim().parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+    }
+    let mut body = vec![0u8; content_length];
+    reader.read_exact(&mut body).ok()?;
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+
+    let rpc_method = body["method"].as_str().map(str::to_string);
+    let params = body["params"].clone();
+    let path = target.split('?').next().unwrap_or("");
+
+    let (status, text) = if path.ends_with("/health") {
+        (200, health.to_string())
+    } else if required_authorization.is_some() && authorization.as_deref() != required_authorization
+    {
+        (401, "Invalid token".to_string())
+    } else {
+        let result = handler(rpc_method.as_deref().unwrap_or(""), &params);
+        (
+            200,
+            serde_json::json!({"jsonrpc": "2.0", "id": body["id"], "result": result}).to_string(),
+        )
+    };
+
+    let reason = if status == 200 { "OK" } else { "Unauthorized" };
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{text}",
+        text.len()
+    );
+    let _ = stream.flush();
+
+    Some(RecordedRequest {
+        target,
+        authorization,
+        rpc_method,
+        params,
+        status,
+    })
+}
+
+/// Send one JSON-RPC request to a daemon with `curl`, with no CLI in between. Give the
+/// full JSON-RPC answer.
+pub fn rpc(url: &str, method: &str, params: serde_json::Value) -> serde_json::Value {
+    let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    let out = Command::new("curl")
+        .args(["-s", "-m", "10", "--noproxy", "*", "-X", "POST"])
+        .args(["-H", "Content-Type: application/json", "--data-binary"])
+        .arg(body.to_string())
+        .arg(format!("{url}/message"))
+        .output()
+        .expect("run curl");
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "no JSON-RPC answer for {method} ({e}): {}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    })
 }

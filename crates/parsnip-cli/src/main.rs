@@ -73,8 +73,8 @@ pub struct Cli {
     // hide_env_values: clap otherwise prints the variable's value in --help, which would
     // put the token into any pasted help output.
     /// Bearer token: required by `serve` for non-localhost, sent by remote-mode clients.
-    /// Clients with no token here read it from the file in PARSNIP_AUTH_TOKEN_FILE or in
-    /// the config key auth_token_file
+    /// For a server on this machine, clients with no token here read it from the file in
+    /// PARSNIP_AUTH_TOKEN_FILE or in the config key auth_token_file
     #[arg(
         long,
         env = "PARSNIP_AUTH_TOKEN",
@@ -224,10 +224,13 @@ impl AppContext {
         if let Some(url) = server_url {
             let client_token = token_sources.resolve(url)?;
             let remote = Arc::new(
-                RemoteStorage::connect_with_fallback(
+                RemoteStorage::connect_with_options(
                     url,
-                    client_token.token,
-                    client_token.fallback,
+                    parsnip_storage::remote::ConnectOptions {
+                        auth_token: client_token.token,
+                        fallback_token: client_token.fallback,
+                        rejected_token_note: client_token.rejected_token_note,
+                    },
                 )
                 .await?,
             );
