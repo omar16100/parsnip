@@ -2,8 +2,7 @@
 
 use clap::{Args, Subcommand};
 
-use crate::commands::not_found::refused;
-use crate::out::outln;
+use crate::commands::not_found::{refused, refused_as_view};
 use crate::view::{emit, CountRow, MutationView, ProjectListView, ProjectRow, ProjectStatsView};
 use crate::{AppContext, Cli};
 
@@ -69,9 +68,14 @@ pub async fn run(args: &ProjectArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Res
         }
         ProjectCommands::Create { name, description } => {
             // Check if project already exists
+            // Nothing is created or changed, so this is a refusal with exit code 1, as
+            // `entity add` of an entity that exists. The message goes through the view,
+            // so that `--format json` gives JSON.
             if ctx.storage.get_project(name).await?.is_some() {
-                outln!("Project '{}' already exists", name)?;
-                return Ok(());
+                return Err(refused_as_view(
+                    &format!("Project '{}' already exists", name),
+                    cli.format,
+                ));
             }
 
             // Created through the atomic path rather than minting an id here: if another

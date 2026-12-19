@@ -7,6 +7,7 @@ use parsnip_core::{Entity, ProjectId};
 
 use crate::exit::{SilentExit, EXIT_REFUSED};
 use crate::out::{errln, outln};
+use crate::view::{emit, MutationView, OutputFormat};
 use crate::AppContext;
 
 /// Report that an entity is not in the project. Return the error that ends the command.
@@ -96,6 +97,18 @@ pub fn refused(message: &str) -> anyhow::Error {
     tracing::info!("{message}");
     // The exit code is 1 also when the message cannot be written (a closed pipe).
     if let Err(error) = outln!("{message}") {
+        tracing::debug!("could not write the message: {error}");
+    }
+    SilentExit(EXIT_REFUSED).into()
+}
+
+/// Report a refusal through the view layer, so that `--format json` gives JSON and not a
+/// line of plain text. Return the error that ends the command with exit code 1.
+///
+/// As in [`refused`], the exit code is 1 also when the message cannot be written.
+pub fn refused_as_view(message: &str, format: OutputFormat) -> anyhow::Error {
+    tracing::info!("{message}");
+    if let Err(error) = emit(&MutationView::new(message), format) {
         tracing::debug!("could not write the message: {error}");
     }
     SilentExit(EXIT_REFUSED).into()

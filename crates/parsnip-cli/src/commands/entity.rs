@@ -3,7 +3,7 @@
 use clap::{Args, Subcommand};
 
 use crate::commands::not_found::{entity_not_found, project_for_entity, project_for_list, refused};
-use crate::out::{errln, outln};
+use crate::out::errln;
 use crate::view::{
     emit, EntityDetailView, EntityListView, EntityRow, MutationView, ObservationRow,
 };
@@ -327,8 +327,9 @@ pub async fn run(args: &EntityArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
                         errln!("Tag '{}' not found on entity", tag);
                     }
 
+                    // Through the view, so that `--format json` gives JSON.
                     if changes.is_empty() {
-                        outln!("No changes specified")?;
+                        emit(&MutationView::new("No changes specified"), cli.format)?;
                         return Ok(());
                     }
                     tracing::info!("Updated entity '{}': {:?}", name, changes);

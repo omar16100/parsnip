@@ -1549,3 +1549,92 @@ fn g3_entity_change_on_an_older_daemon_prints_one_note() {
         result.stderr
     );
 }
+
+// ── G4: messages in JSON mode ──────────────────────────────────────────────────
+
+fn parse_json(result: &Finished) -> serde_json::Value {
+    serde_json::from_str(&result.stdout)
+        .unwrap_or_else(|e| panic!("stdout is not JSON ({e}): {}", result.stdout))
+}
+
+/// With `--format json` these two messages were plain text, so the output was not JSON.
+#[test]
+fn g4_no_changes_message_is_json_in_json_mode() {
+    let dir = TempDir::new().unwrap();
+    add_note(dir.path(), "a", "a fact");
+
+    let result = finish(local(dir.path()).args([
+        "--format",
+        "json",
+        "entity",
+        "update",
+        "a",
+        "--remove-tag",
+        "absent",
+    ]));
+    assert_exit(&result, 0);
+    assert_eq!(
+        parse_json(&result),
+        serde_json::json!({"message": "No changes specified"})
+    );
+    assert_eq!(result.stderr, "Tag 'absent' not found on entity\n");
+
+    let result = finish(local(dir.path()).args(["--format", "json", "entity", "update", "a"]));
+    assert_exit(&result, 0);
+    assert_eq!(parse_json(&result)["message"], "No changes specified");
+
+    // The table output has the same text as before.
+    let result = finish(local(dir.path()).args(["entity", "update", "a"]));
+    assert_exit(&result, 0);
+    assert_eq!(result.stdout, "No changes specified\n");
+}
+
+/// `project create` of a project that exists changes nothing. That is a refusal: exit
+/// code 1, as for `entity add` of an entity that exists.
+#[test]
+fn g4_project_create_of_a_project_that_exists_is_a_refusal() {
+    let dir = TempDir::new().unwrap();
+    stdout_of(local(dir.path()).args(["project", "create", "pp", "--description", "first"]));
+
+    let result =
+        finish(local(dir.path()).args(["project", "create", "pp", "--description", "second"]));
+    assert_exit(&result, 1);
+    assert_eq!(result.stdout, "Project 'pp' already exists\n");
+    assert!(!result.stderr.contains("Error:"), "{}", result.stderr);
+
+    let result = finish(local(dir.path()).args(["--format", "json", "project", "create", "pp"]));
+    assert_exit(&result, 1);
+    assert_eq!(
+        parse_json(&result),
+        serde_json::json!({"message": "Project 'pp' already exists"})
+    );
+
+    // The exit code does not depend on the reader of stdout.
+    let result = finish(
+        local(dir.path())
+            .args(["project", "create", "pp"])
+            .stdout(closed_pipe()),
+    );
+    assert_exit(&result, 1);
+    assert_eq!(result.stderr, "");
+
+    // Nothing changed.
+    let projects = stdout_of(local(dir.path()).args(["project", "list"]));
+    assert!(projects.contains("pp - first"), "{projects}");
+
+    // A new project is created with exit code 0, in the two formats.
+    stdout_of(local(dir.path()).args(["project", "create", "new_one"]));
+    let created =
+        finish(local(dir.path()).args(["--format", "json", "project", "create", "new_two"]));
+    assert_exit(&created, 0);
+    assert_eq!(parse_json(&created)["message"], "Created project: new_two");
+
+    // The daemon gives the same results.
+    let daemon = start_daemon(dir.path(), None);
+    let result = finish(remote(&daemon.url).args(["--format", "json", "project", "create", "pp"]));
+    assert_exit(&result, 1);
+    assert_eq!(
+        parse_json(&result)["message"],
+        "Project 'pp' already exists"
+    );
+}
