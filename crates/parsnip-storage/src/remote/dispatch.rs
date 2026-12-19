@@ -169,12 +169,26 @@ impl<S: StorageBackend + ?Sized> StorageDispatcher<S> {
                 // entity keys embed the id, so rebinding would orphan every entity saved
                 // under the old one. Saving the same id again (e.g. a new description) is fine.
                 let _guard = self.project_create_lock.lock().await;
-                if let Some(existing) = b.get_project(&p.project.name).await.map_err(wire)? {
-                    if existing.id != p.project.id {
-                        return Err(wire(crate::error::StorageError::DuplicateProject(format!(
-                            "{} already exists with a different id",
-                            p.project.name
-                        ))));
+                match b.get_project(&p.project.name).await.map_err(wire)? {
+                    Some(existing) => {
+                        if existing.id != p.project.id {
+                            return Err(wire(crate::error::StorageError::DuplicateProject(
+                                format!("{} already exists with a different id", p.project.name),
+                            )));
+                        }
+                    }
+                    // This save makes the project, so the name gets the check of
+                    // `get_or_create_project`. A project that is there has no check: an
+                    // old project with an invalid name stays usable.
+                    None => {
+                        if let Err(invalid) = validate_project_name(&p.project.name) {
+                            tracing::debug!(
+                                project = %p.project.name,
+                                %invalid,
+                                "refused to save a new project"
+                            );
+                            return Err(WireError::new("InvalidParams", invalid.to_string()));
+                        }
                     }
                 }
                 b.save_project(&p.project).await.map_err(wire)?;
@@ -533,5 +547,60 @@ mod tests {
             .await
             .expect_err("a mutation with no project id must be refused");
         assert_eq!(err.kind, "InvalidParams");
+    }
+
+    /// `storage/save_project` made a project with any name: a client that sends the RPC
+    /// directly got `" raw rpc "` into the database.
+    #[tokio::test]
+    async fn save_project_refuses_a_new_project_with_an_invalid_name() {
+        let d = dispatcher();
+        let long_name = "x".repeat(parsnip_core::MAX_PROJECT_NAME_LEN + 1);
+        for name in ["", " raw rpc ", "x ", "\tx", long_name.as_str()] {
+            let err = d
+                .dispatch(
+                    method::SAVE_PROJECT,
+                    serde_json::json!({ "project": Project::new(name) }),
+                )
+                .await
+                .expect_err("a new project with an invalid name must be refused");
+            assert_eq!(err.kind, "InvalidParams", "{name:?}");
+            assert!(
+                err.detail.starts_with("Project name"),
+                "{name:?}: {}",
+                err.detail
+            );
+        }
+        let projects = d
+            .dispatch(method::GET_ALL_PROJECTS, Value::Null)
+            .await
+            .unwrap();
+        assert_eq!(projects, serde_json::json!([]), "nothing was created");
+
+        // A valid name is saved as before.
+        d.dispatch(
+            method::SAVE_PROJECT,
+            serde_json::json!({ "project": Project::new("valid name") }),
+        )
+        .await
+        .expect("a valid new project is saved");
+    }
+
+    #[tokio::test]
+    async fn save_project_still_saves_an_old_project_with_an_invalid_name() {
+        let backend = Arc::new(MemoryStorage::new());
+        let old = Project::new(" x");
+        backend.save_project(&old).await.unwrap();
+        let d = StorageDispatcher::new(backend.clone());
+
+        // The same id with a new description: the project is not new, so no name check.
+        let described = old.clone().with_description("an old project");
+        d.dispatch(
+            method::SAVE_PROJECT,
+            serde_json::json!({ "project": described }),
+        )
+        .await
+        .expect("an old project with an invalid name stays usable");
+        let stored = backend.get_project(" x").await.unwrap().unwrap();
+        assert_eq!(stored.description.as_deref(), Some("an old project"));
     }
 }

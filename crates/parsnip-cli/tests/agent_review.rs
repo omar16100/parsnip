@@ -1177,3 +1177,41 @@ fn f9_client_uses_the_new_method_only_when_the_daemon_has_it() {
         serde_json::json!(["a fact"])
     );
 }
+
+// ── F10: storage/save_project checks the name of a new project ─────────────────
+
+#[test]
+fn f10_daemon_refuses_save_project_for_a_new_project_with_an_invalid_name() {
+    use parsnip_core::Project;
+
+    let dir = TempDir::new().unwrap();
+    let daemon = start_daemon(dir.path(), None);
+
+    for name in ["", " raw rpc ", "trailing "] {
+        let answer = common::rpc(
+            &daemon.url,
+            "storage/save_project",
+            serde_json::json!({ "project": Project::new(name) }),
+        );
+        assert_eq!(
+            answer["error"]["data"]["kind"], "InvalidParams",
+            "{name:?}: {answer}"
+        );
+        let message = answer["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.starts_with("Project name"), "{name:?}: {answer}");
+    }
+    let projects = stdout_of(remote(&daemon.url).args(["project", "list"]));
+    assert!(projects.starts_with("No projects found"), "{projects}");
+
+    // A valid name is saved, and the CLI commands that save a project still work.
+    let answer = common::rpc(
+        &daemon.url,
+        "storage/save_project",
+        serde_json::json!({ "project": Project::new("by rpc") }),
+    );
+    assert!(answer["error"].is_null(), "{answer}");
+    stdout_of(remote(&daemon.url).args(["project", "create", "by_cli", "--description", "text"]));
+    let projects = stdout_of(remote(&daemon.url).args(["project", "list"]));
+    assert!(projects.contains("by rpc"), "{projects}");
+    assert!(projects.contains("by_cli - text"), "{projects}");
+}
