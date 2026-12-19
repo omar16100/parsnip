@@ -464,7 +464,7 @@ fn main() -> std::process::ExitCode {
     // one `Error:` line on stderr, as before.
     let (code, text) = exit::outcome(&result);
     if let Some(text) = text {
-        eprintln!("{text}");
+        out::errln!("{text}");
     }
     std::process::ExitCode::from(u8::try_from(code).unwrap_or(1))
 }
@@ -495,7 +495,10 @@ async fn run(cli: Cli, token_from_env: bool) -> anyhow::Result<()> {
             fmt::layer()
                 .with_writer(std::io::stderr)
                 // No colour codes in log files (e.g. a launchd daemon's StandardErrorPath).
-                .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr())),
+                .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+                // The layer reports a failed write with `eprintln!`. With a closed stderr
+                // that panics, and the release build then ends with SIGABRT.
+                .log_internal_errors(false),
         )
         .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| filter.into()))
         .init();
@@ -545,7 +548,7 @@ async fn run(cli: Cli, token_from_env: bool) -> anyhow::Result<()> {
     // Refuse an output format the command cannot render before anything runs, so a
     // mutation is never performed and then reported as a usage error.
     if let Err(message) = check_format(&cli.command, cli.format) {
-        eprintln!("{message}");
+        out::errln!("{message}");
         std::process::exit(2);
     }
 

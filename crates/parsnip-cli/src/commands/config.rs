@@ -3,7 +3,7 @@
 use clap::{Args, Subcommand};
 
 use crate::config::{config_file_path, Config};
-use crate::out::outln;
+use crate::out::{errln, outln};
 
 #[derive(Args)]
 pub struct ConfigArgs {
@@ -52,8 +52,8 @@ fn run_get(key: &str) -> anyhow::Result<()> {
     match config.get(key) {
         Some(value) => outln!("{}", value)?,
         None => {
-            eprintln!("Unknown config key: {}", key);
-            eprintln!("Available keys: {}", Config::keys().join(", "));
+            errln!("Unknown config key: {}", key);
+            errln!("Available keys: {}", Config::keys().join(", "));
             std::process::exit(1);
         }
     }

@@ -27,7 +27,11 @@ pub fn outcome(result: &anyhow::Result<()>) -> (i32, Option<String>) {
     match result {
         Ok(()) => (0, None),
         Err(error) => {
-            if is_broken_pipe(error) {
+            // The reader of `parsnip export | head -1` closes the pipe after one line.
+            // That is not a failure of the command, so the exit code is 0 and there is no
+            // error text. Only a stdout write of the output helpers counts: a broken pipe
+            // from a file or from a socket is a failure.
+            if crate::out::is_stdout_closed(error) {
                 return (0, None);
             }
             match error.downcast_ref::<SilentExit>() {
@@ -36,18 +40,6 @@ pub fn outcome(result: &anyhow::Result<()>) -> (i32, Option<String>) {
             }
         }
     }
-}
-
-/// True when the error, or one of its causes, is a write to a closed pipe.
-///
-/// The reader of `parsnip export | head -1` closes the pipe after one line. That is not a
-/// failure of the command, so the exit code is 0 and there is no error text.
-fn is_broken_pipe(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
-    })
 }
 
 #[cfg(test)]
@@ -73,17 +65,29 @@ mod tests {
         assert!(text.unwrap().starts_with("Error: the database is locked"));
     }
 
+    fn closed_stdout() -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::BrokenPipe, crate::out::StdoutClosed)
+    }
+
     #[test]
-    fn closed_pipe_gives_exit_code_0_and_no_text() {
-        let pipe = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
-        let result: anyhow::Result<()> = Err(pipe.into());
+    fn closed_stdout_gives_exit_code_0_and_no_text() {
+        let result: anyhow::Result<()> = Err(closed_stdout().into());
         assert_eq!(outcome(&result), (0, None));
 
         // The pipe error can be below a context message.
-        let pipe = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
         let result: anyhow::Result<()> =
-            Err(anyhow::Error::from(pipe).context("could not write the export"));
+            Err(anyhow::Error::from(closed_stdout()).context("could not print the list"));
         assert_eq!(outcome(&result), (0, None));
+    }
+
+    /// `export -o <fifo>` with no reader: the export is not complete, so it is a failure.
+    #[test]
+    fn broken_pipe_of_a_file_write_is_a_failure() {
+        let pipe = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        let result: anyhow::Result<()> = Err(pipe.into());
+        let (code, text) = outcome(&result);
+        assert_eq!(code, 1);
+        assert!(text.unwrap().starts_with("Error:"));
     }
 
     #[test]

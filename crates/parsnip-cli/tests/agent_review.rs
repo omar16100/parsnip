@@ -299,3 +299,185 @@ fn f3_hybrid_has_each_exact_result() {
     let daemon = start_daemon(dir.path(), None);
     assert_eq!(search_order(&mut remote(&daemon.url), &["learn"]), expected);
 }
+
+// ── F5: closed pipe, exact rule ────────────────────────────────────────────────
+
+/// The write end of a pipe that has no reader. Each write to it fails, as a write to
+/// stdout fails in `parsnip ... | true`.
+fn closed_pipe() -> std::process::Stdio {
+    let (reader, writer) = std::io::pipe().expect("make a pipe");
+    drop(reader);
+    std::process::Stdio::from(writer)
+}
+
+/// A "not found" result is a failure of the command. A reader that does not read the
+/// message does not change that: `parsnip entity get nosuch | true` gave exit code 0.
+#[test]
+fn f5_not_found_and_already_exists_keep_exit_code_1_when_stdout_is_closed() {
+    let dir = TempDir::new().unwrap();
+    add_note(dir.path(), "seed", "a fact");
+    stdout_of(local(dir.path()).args(["relation", "add", "seed", "seed", "-t", "is"]));
+
+    for args in [
+        vec!["entity", "get", "nosuch"],
+        vec!["entity", "observe", "nosuch", "a fact"],
+        vec!["entity", "delete", "nosuch", "--force"],
+        vec!["entity", "add", "seed", "--type", "note"],
+        vec!["relation", "delete", "seed", "seed", "-t", "other"],
+        vec!["relation", "traverse", "nosuch"],
+        vec!["project", "stats", "nope"],
+        vec!["-p", "nope", "export"],
+    ] {
+        let result = finish(local(dir.path()).args(&args).stdout(closed_pipe()));
+        assert_eq!(result.code, Some(1), "{args:?}: {}", result.stderr);
+        assert_eq!(result.stderr, "", "{args:?}");
+    }
+}
+
+/// The result of C9 stays: a command that succeeds, and whose reader closed the pipe, has
+/// exit code 0 and no error text.
+#[test]
+fn f5_successful_output_to_a_closed_stdout_keeps_exit_code_0() {
+    let dir = TempDir::new().unwrap();
+    add_note(dir.path(), "seed", "a fact");
+
+    for args in [
+        vec!["entity", "list"],
+        vec!["entity", "get", "seed"],
+        vec!["--format", "json", "search", "fact"],
+        vec!["export"],
+        vec!["project", "list"],
+        vec!["completions", "zsh"],
+        vec!["config", "list"],
+    ] {
+        let result = finish(local(dir.path()).args(&args).stdout(closed_pipe()));
+        assert_eq!(result.code, Some(0), "{args:?}: {}", result.stderr);
+        assert_eq!(result.stderr, "", "{args:?}");
+    }
+}
+
+/// `export -o FILE` writes a file, not stdout. A write error of that file is a failure:
+/// the export is not complete. It was exit code 0 when the error was a broken pipe.
+#[cfg(unix)]
+#[test]
+fn f5_export_to_a_fifo_whose_reader_is_gone_is_an_error() {
+    let dir = TempDir::new().unwrap();
+    // The export is larger than a pipe buffer, so the write cannot end before the reader
+    // goes away.
+    let entities: Vec<serde_json::Value> = (0..300)
+        .map(|i| {
+            serde_json::json!({
+                "name": format!("bulk_{i:03}"),
+                "entityType": "note",
+                "observations": [format!("observation {i} {}", "y".repeat(1000))],
+            })
+        })
+        .collect();
+    let import_file = dir.path().join("bulk.json");
+    std::fs::write(
+        &import_file,
+        serde_json::json!({
+            "version": "1.0",
+            "projects": [{"name": "default", "entities": entities, "relations": []}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    stdout_of(local(dir.path()).arg("import").arg(&import_file));
+
+    let fifo = dir.path().join("export.fifo");
+    let made = Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("run mkfifo");
+    assert!(made.success());
+
+    let child = local(dir.path())
+        .args(["export", "-o"])
+        .arg(&fifo)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn parsnip");
+    // The open for read ends when the child opens the fifo for write. Then the reader
+    // goes away with no read.
+    drop(std::fs::File::open(&fifo).expect("open the fifo"));
+
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stderr.starts_with("Error:"), "{stderr}");
+    assert!(
+        !stdout.contains("Exported to"),
+        "a failed export must not report success: {stdout}"
+    );
+}
+
+/// `eprintln!` panics when stderr is a closed pipe, and the release build then ends with
+/// SIGABRT: `parsnip -p nope entity list 2>&1 | head -0` gave exit code 134.
+#[test]
+fn f5_closed_stderr_does_not_stop_the_program() {
+    let dir = TempDir::new().unwrap();
+    add_note(dir.path(), "seed", "a fact");
+
+    // The note about the project goes to the closed stderr. The result is on stdout.
+    let result = finish(
+        local(dir.path())
+            .args(["-p", "nope", "entity", "list"])
+            .stderr(closed_pipe()),
+    );
+    assert_eq!(result.code, Some(0), "{}", result.stdout);
+    assert_eq!(result.stdout, "No entities found in project 'nope'\n");
+
+    // stdout and stderr are one closed pipe, as in `2>&1 | head -0`.
+    let result = finish(
+        local(dir.path())
+            .args(["-p", "nope", "entity", "list"])
+            .stdout(closed_pipe())
+            .stderr(closed_pipe()),
+    );
+    assert_eq!(result.code, Some(0));
+
+    // A "not found" result with a closed stderr keeps its message and its exit code.
+    let result = finish(
+        local(dir.path())
+            .args(["-p", "nope", "entity", "get", "x"])
+            .stderr(closed_pipe()),
+    );
+    assert_eq!(result.code, Some(1), "{}", result.stdout);
+    assert_eq!(result.stdout, "Entity 'x' not found in project 'nope'\n");
+
+    // An error line, a usage message and the log lines go to the closed stderr.
+    let unreachable = format!("http://127.0.0.1:{}", common::free_port());
+    for (mut cmd, code) in [
+        (remote(&unreachable), 1),
+        (local(dir.path()), 2),
+        (local(dir.path()), 1),
+        (local(dir.path()), 0),
+    ]
+    .into_iter()
+    .zip([
+        vec!["entity", "list"],
+        vec!["--format", "csv", "entity", "get", "seed"],
+        vec!["config", "get", "no_such_key"],
+        vec!["-vvv", "entity", "list"],
+    ])
+    .map(|((mut cmd, code), args)| {
+        cmd.args(&args);
+        (cmd, code)
+    }) {
+        let result = finish(cmd.stderr(closed_pipe()));
+        assert_eq!(
+            result.code,
+            Some(code),
+            "{:?}: {}",
+            cmd.get_args().collect::<Vec<_>>(),
+            result.stdout
+        );
+    }
+}

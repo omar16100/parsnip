@@ -52,8 +52,8 @@ pub trait Render: Serialize {
 /// Exits with status 2 when the format cannot represent the view, rather than emitting
 /// something that looks like data but is not.
 pub fn emit<V: Render>(view: &V, format: OutputFormat) -> anyhow::Result<()> {
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
+    // The write errors of this writer have the marker for a closed pipe.
+    let mut out = crate::out::stdout();
 
     match format {
         OutputFormat::Table => view.table(&mut out)?,
@@ -66,7 +66,7 @@ pub fn emit<V: Render>(view: &V, format: OutputFormat) -> anyhow::Result<()> {
         OutputFormat::Csv => match view.csv(&mut out) {
             Some(result) => result?,
             None => {
-                eprintln!(
+                crate::out::errln!(
                     "csv output is not supported for this command; it has no row shape. \
                      Use --format json."
                 );
@@ -74,7 +74,7 @@ pub fn emit<V: Render>(view: &V, format: OutputFormat) -> anyhow::Result<()> {
             }
         },
         OutputFormat::Graphml => {
-            eprintln!("graphml output is only supported by `parsnip export`.");
+            crate::out::errln!("graphml output is only supported by `parsnip export`.");
             std::process::exit(2);
         }
     }
