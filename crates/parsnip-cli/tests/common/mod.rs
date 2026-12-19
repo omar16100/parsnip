@@ -302,9 +302,7 @@ impl FakeDaemon {
                     }
                     let Ok(stream) = stream else { continue };
                     connections.fetch_add(1, Ordering::SeqCst);
-                    if let Some(recorded) = answer(stream, &health, required.as_deref(), &handler) {
-                        requests.lock().unwrap().push(recorded);
-                    }
+                    answer(stream, &health, required.as_deref(), &handler, &requests);
                 }
             })
         };
@@ -365,7 +363,8 @@ fn answer(
     health: &str,
     required_authorization: Option<&str>,
     handler: &RpcHandler,
-) -> Option<RecordedRequest> {
+    requests: &std::sync::Mutex<Vec<RecordedRequest>>,
+) -> Option<()> {
     use std::io::{BufRead, BufReader, Read, Write};
 
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
@@ -411,6 +410,17 @@ fn answer(
         )
     };
 
+    // Record the request BEFORE the answer goes out. The client can end as soon as it has
+    // the answer, and the test then reads the list at once. A record that is made after
+    // the answer is a race (seen on Linux: the last request was not in the list).
+    requests.lock().unwrap().push(RecordedRequest {
+        target,
+        authorization,
+        rpc_method,
+        params,
+        status,
+    });
+
     let reason = if status == 200 { "OK" } else { "Unauthorized" };
     let _ = write!(
         stream,
@@ -419,14 +429,7 @@ fn answer(
         text.len()
     );
     let _ = stream.flush();
-
-    Some(RecordedRequest {
-        target,
-        authorization,
-        rpc_method,
-        params,
-        status,
-    })
+    Some(())
 }
 
 /// Send one JSON-RPC request to a daemon with `curl`, with no CLI in between. Give the
