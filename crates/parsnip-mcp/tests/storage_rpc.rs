@@ -572,3 +572,72 @@ async fn mcp_tools_do_not_create_a_project_with_an_invalid_name() {
     assert!(result.get("isError").is_none(), "{result}");
     assert!(backend.get_entity("e", &old.id).await.unwrap().is_some());
 }
+
+/// A stale first token and a correct fallback token: the client tries one time more and
+/// keeps the fallback for all subsequent calls.
+#[tokio::test]
+async fn fallback_token_is_tried_once_after_a_rejection() {
+    let (base, _) = spawn_daemon(Some("correct-token".into())).await;
+
+    let remote = RemoteStorage::connect_with_fallback(
+        &base,
+        Some("stale-token".into()),
+        Some("correct-token".into()),
+    )
+    .await
+    .unwrap();
+
+    assert!(remote.health_check().await.unwrap());
+    // A write after the retry: the request body went out a second time, complete.
+    let project = remote.get_or_create_project("after_retry").await.unwrap();
+    let entity = Entity::new(project.id.clone(), "kept", "note");
+    remote.save_entity(&entity).await.unwrap();
+    assert!(remote
+        .get_entity("kept", &project.id)
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test]
+async fn first_call_with_a_stale_token_is_a_write_and_is_applied_one_time() {
+    let (base, backend) = spawn_daemon(Some("correct-token".into())).await;
+    let remote = RemoteStorage::connect_with_fallback(
+        &base,
+        Some("stale-token".into()),
+        Some("correct-token".into()),
+    )
+    .await
+    .unwrap();
+
+    remote.get_or_create_project("made_once").await.unwrap();
+    let projects = backend.get_all_projects().await.unwrap();
+    assert_eq!(projects.len(), 1, "{projects:?}");
+}
+
+#[tokio::test]
+async fn wrong_fallback_token_gives_the_rejection_message() {
+    let (base, _) = spawn_daemon(Some("correct-token".into())).await;
+    let remote = RemoteStorage::connect_with_fallback(
+        &base,
+        Some("stale-token".into()),
+        Some("also-wrong".into()),
+    )
+    .await
+    .unwrap();
+
+    let err = remote.health_check().await.expect_err("two wrong tokens");
+    assert!(err.to_string().contains("rejected the token"), "{err}");
+    // The second call does not loop: there is no token left to try.
+    let err = remote.health_check().await.expect_err("still wrong");
+    assert!(err.to_string().contains("rejected the token"), "{err}");
+}
+
+#[tokio::test]
+async fn no_first_token_and_a_correct_fallback_is_accepted() {
+    let (base, _) = spawn_daemon(Some("correct-token".into())).await;
+    let remote = RemoteStorage::connect_with_fallback(&base, None, Some("correct-token".into()))
+        .await
+        .unwrap();
+    assert!(remote.health_check().await.unwrap());
+}

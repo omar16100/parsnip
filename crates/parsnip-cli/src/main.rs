@@ -3,9 +3,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
+mod auth;
 mod commands;
 mod config;
 mod exit;
@@ -70,7 +71,9 @@ pub struct Cli {
 
     // hide_env_values: clap otherwise prints the variable's value in --help, which would
     // put the token into any pasted help output.
-    /// Bearer token: required by `serve` for non-localhost, sent by remote-mode clients
+    /// Bearer token: required by `serve` for non-localhost, sent by remote-mode clients.
+    /// Clients with no token here read it from the file in PARSNIP_AUTH_TOKEN_FILE or in
+    /// the config key auth_token_file
     #[arg(
         long,
         env = "PARSNIP_AUTH_TOKEN",
@@ -180,10 +183,23 @@ fn create_secure_dir(path: &Path) -> std::io::Result<()> {
 }
 
 impl AppContext {
-    pub async fn new(cli: &Cli, server_url: Option<&str>) -> anyhow::Result<Self> {
+    /// `token_sources` gives the token of the client role. Local mode does not read it.
+    pub async fn new(
+        cli: &Cli,
+        server_url: Option<&str>,
+        token_sources: &auth::TokenSources,
+    ) -> anyhow::Result<Self> {
         #[cfg(feature = "remote")]
         if let Some(url) = server_url {
-            let remote = Arc::new(RemoteStorage::connect(url, cli.auth_token.clone()).await?);
+            let client_token = token_sources.resolve(url)?;
+            let remote = Arc::new(
+                RemoteStorage::connect_with_fallback(
+                    url,
+                    client_token.token,
+                    client_token.fallback,
+                )
+                .await?,
+            );
             tracing::debug!(url, "using remote storage");
             return Ok(Self {
                 storage: remote.clone(),
@@ -191,8 +207,11 @@ impl AppContext {
             });
         }
         #[cfg(not(feature = "remote"))]
-        if server_url.is_some() {
-            anyhow::bail!("--server needs a build with the `remote` feature");
+        {
+            let _ = token_sources;
+            if server_url.is_some() {
+                anyhow::bail!("--server needs a build with the `remote` feature");
+            }
         }
 
         let data_dir = cli.data_dir();
@@ -413,9 +432,14 @@ async fn resolve_bind(
 // multi-threaded one because it is a daemon handling concurrent clients whose storage
 // calls block on redb I/O.
 fn main() -> std::process::ExitCode {
-    let cli = Cli::parse();
+    // `Cli::parse()` gives one value for `--auth-token` and `PARSNIP_AUTH_TOKEN`. The
+    // matches also tell which of the two it came from, and the token retry needs that.
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    let token_from_env =
+        matches.value_source("auth_token") == Some(clap::parser::ValueSource::EnvVariable);
 
-    let result = start_runtime(&cli).and_then(|runtime| runtime.block_on(run(cli)));
+    let result = start_runtime(&cli).and_then(|runtime| runtime.block_on(run(cli, token_from_env)));
 
     // A handler that printed its own message returns `SilentExit`. All other errors get
     // one `Error:` line on stderr, as before.
@@ -435,7 +459,7 @@ fn start_runtime(cli: &Cli) -> anyhow::Result<tokio::runtime::Runtime> {
     })
 }
 
-async fn run(cli: Cli) -> anyhow::Result<()> {
+async fn run(cli: Cli, token_from_env: bool) -> anyhow::Result<()> {
     // Set up logging based on verbosity
     let filter = match cli.verbose {
         0 if cli.quiet => "error",
@@ -475,12 +499,28 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     // has a clap default, so an unset flag is indistinguishable from an explicit
     // `-p default`, and silently preferring the config value would change which project
     // every existing command operates on.
+    //
+    // The key `auth_token_file` is also read, but only by a remote client (see `auth`).
+    let config = if cli.local {
+        config::Config::default()
+    } else {
+        config::Config::load()
+    };
     let server_url = if cli.local {
         None
     } else {
-        cli.server
-            .clone()
-            .or_else(|| config::Config::load().server_url)
+        cli.server.clone().or_else(|| config.server_url.clone())
+    };
+
+    // The inputs for the client token. The server role below does not use them: `serve`
+    // with the SSE transport takes its token only from the flag or from the variable.
+    let token_sources = auth::TokenSources {
+        explicit: cli.auth_token.clone(),
+        explicit_from_env: token_from_env,
+        env_file: std::env::var_os("PARSNIP_AUTH_TOKEN_FILE")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from),
+        config_file: config.auth_token_file.clone(),
     };
 
     // Refuse an output format the command cannot render before anything runs, so a
@@ -500,7 +540,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     };
 
     // Initialize storage
-    let ctx = AppContext::new(&cli, server_url.as_deref()).await?;
+    let ctx = AppContext::new(&cli, server_url.as_deref(), &token_sources).await?;
 
     match &cli.command {
         Commands::Entity(args) => entity::run(args, &cli, &ctx).await?,
