@@ -1,11 +1,11 @@
-//! The "not found" result of the commands.
+//! The "not found" and "refused" results of the commands.
 //!
 //! The message stays on stdout, because agents frequently hide stderr and because tools
 //! match its text. The process exit code is 1, so that a shell chain (`a && b`) stops.
 
 use parsnip_core::Entity;
 
-use crate::exit::{SilentExit, EXIT_NOT_FOUND};
+use crate::exit::{SilentExit, EXIT_REFUSED};
 use crate::AppContext;
 
 /// Report that an entity is not in the project. Return the error that ends the command.
@@ -31,14 +31,15 @@ pub async fn entity_not_found(
     }
 
     tracing::info!("{label} '{name}' not found in project '{project}'");
-    SilentExit(EXIT_NOT_FOUND).into()
+    SilentExit(EXIT_REFUSED).into()
 }
 
-/// Report a "not found" result that has one message line and no project hint.
-pub fn not_found(message: &str) -> anyhow::Error {
+/// Report a result that has one message line: a project that is not found, or a change
+/// that the command refuses. Return the error that ends the command with exit code 1.
+pub fn refused(message: &str) -> anyhow::Error {
     println!("{message}");
     tracing::info!("{message}");
-    SilentExit(EXIT_NOT_FOUND).into()
+    SilentExit(EXIT_REFUSED).into()
 }
 
 /// The hint line for the projects that have the entity. `None` when there is no project.

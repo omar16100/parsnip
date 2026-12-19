@@ -341,3 +341,113 @@ fn c2_search_takes_a_query_that_starts_with_a_hyphen() {
     );
     assert!(result.stdout.contains("audio"), "{}", result.stdout);
 }
+
+// ── C3: `entity add` does not replace ──────────────────────────────────────────
+
+const ALREADY_EXISTS: &str = "Entity 'x' already exists in project 'default'. \
+     Use 'parsnip entity observe' to add an observation, or --replace to replace it.";
+
+#[test]
+fn c3_entity_add_refuses_a_name_that_exists() {
+    let dir = TempDir::new().unwrap();
+    stdout_of(local(dir.path()).args([
+        "entity",
+        "add",
+        "x",
+        "--type",
+        "note",
+        "-o",
+        "first fact",
+        "--tag",
+        "keep",
+    ]));
+
+    let result = finish(local(dir.path()).args([
+        "entity",
+        "add",
+        "x",
+        "--type",
+        "other",
+        "-o",
+        "second fact",
+    ]));
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
+    assert_eq!(result.stdout.trim_end(), ALREADY_EXISTS);
+    assert!(!result.stderr.contains("Error:"), "{}", result.stderr);
+
+    // Nothing changed.
+    assert_eq!(observations(dir.path(), "x"), ["first fact"]);
+    let detail = json_of(local(dir.path()).args(["--format", "json", "entity", "get", "x"]));
+    assert_eq!(detail["entityType"], "note");
+    assert_eq!(detail["tags"], serde_json::json!(["keep"]));
+}
+
+#[test]
+fn c3_entity_add_with_replace_replaces_the_entity() {
+    let dir = TempDir::new().unwrap();
+    stdout_of(local(dir.path()).args(["entity", "add", "x", "--type", "note", "-o", "first fact"]));
+
+    let result = finish(local(dir.path()).args([
+        "entity",
+        "add",
+        "x",
+        "--type",
+        "other",
+        "-o",
+        "second fact",
+        "--replace",
+    ]));
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert!(
+        result.stdout.contains("Created entity: x (type: other)"),
+        "{}",
+        result.stdout
+    );
+    assert_eq!(observations(dir.path(), "x"), ["second fact"]);
+
+    // --replace on a new name adds the entity.
+    let result =
+        finish(local(dir.path()).args(["entity", "add", "fresh", "--type", "note", "--replace"]));
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+}
+
+#[test]
+fn c3_one_name_in_two_projects_is_not_a_conflict() {
+    let dir = TempDir::new().unwrap();
+    add_local(dir.path(), "default", "x");
+
+    let result =
+        finish(local(dir.path()).args(["-p", "work", "entity", "add", "x", "--type", "note"]));
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+}
+
+#[test]
+fn c3_remote_entity_add_refuses_a_name_that_exists() {
+    let dir = TempDir::new().unwrap();
+    let daemon = start_daemon(dir.path(), None);
+    let url = &daemon.url;
+    stdout_of(remote(url).args(["entity", "add", "x", "--type", "note", "-o", "first fact"]));
+
+    let result =
+        finish(remote(url).args(["entity", "add", "x", "--type", "note", "-o", "second fact"]));
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
+    assert_eq!(result.stdout.trim_end(), ALREADY_EXISTS);
+
+    let got = stdout_of(remote(url).args(["entity", "get", "x"]));
+    assert!(got.contains("first fact"), "{got}");
+    assert!(!got.contains("second fact"), "{got}");
+
+    stdout_of(remote(url).args([
+        "entity",
+        "add",
+        "x",
+        "--type",
+        "note",
+        "-o",
+        "second fact",
+        "--replace",
+    ]));
+    let got = stdout_of(remote(url).args(["entity", "get", "x"]));
+    assert!(got.contains("second fact"), "{got}");
+    assert!(!got.contains("first fact"), "{got}");
+}

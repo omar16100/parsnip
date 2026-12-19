@@ -2,7 +2,7 @@
 
 use clap::{Args, Subcommand};
 
-use crate::commands::not_found::entity_not_found;
+use crate::commands::not_found::{entity_not_found, refused};
 use crate::view::{
     emit, EntityDetailView, EntityListView, EntityRow, MutationView, ObservationRow,
 };
@@ -17,7 +17,7 @@ pub struct EntityArgs {
 
 #[derive(Subcommand)]
 pub enum EntityCommands {
-    /// Add a new entity
+    /// Add a new entity. Use `entity observe` to add to an entity that exists
     Add {
         /// Entity name
         name: String,
@@ -32,6 +32,10 @@ pub enum EntityCommands {
         /// Tags for the entity
         #[arg(long)]
         tag: Vec<String>,
+        /// Replace the entity when an entity with this name is in the project.
+        /// Without this flag the command changes nothing and gives exit code 1.
+        #[arg(long)]
+        replace: bool,
     },
     /// List entities
     List {
@@ -100,8 +104,25 @@ pub async fn run(args: &EntityArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
             r#type,
             obs,
             tag,
+            replace,
         } => {
             let project_id = get_project_id(&cli.project, ctx).await?;
+
+            // `save_entity` replaces an entity that has the same name. Agents called
+            // `entity add` two times for one name and lost the first observations with
+            // no message, so a replace needs the explicit flag.
+            if !replace && ctx.storage.get_entity(name, &project_id).await?.is_some() {
+                tracing::info!(
+                    "Entity '{}' is in project '{}' and --replace is not set",
+                    name,
+                    cli.project
+                );
+                return Err(refused(&format!(
+                    "Entity '{}' already exists in project '{}'. Use 'parsnip entity \
+                     observe' to add an observation, or --replace to replace it.",
+                    name, cli.project
+                )));
+            }
 
             let mut entity = Entity::new(project_id, name, r#type.as_str());
             for observation in obs {

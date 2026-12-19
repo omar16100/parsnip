@@ -16,8 +16,8 @@ impl std::fmt::Display for SilentExit {
 
 impl std::error::Error for SilentExit {}
 
-/// The exit code for a result that is "not found" or "refused".
-pub const EXIT_NOT_FOUND: i32 = 1;
+/// The exit code for a "not found" result and for a change that a command refuses.
+pub const EXIT_REFUSED: i32 = 1;
 
 /// Find the exit code and the text to print for the result of a command.
 ///
@@ -43,7 +43,7 @@ mod tests {
 
     #[test]
     fn silent_exit_gives_its_code_and_no_text() {
-        let result: anyhow::Result<()> = Err(SilentExit(EXIT_NOT_FOUND).into());
+        let result: anyhow::Result<()> = Err(SilentExit(EXIT_REFUSED).into());
         assert_eq!(outcome(&result), (1, None));
     }
 

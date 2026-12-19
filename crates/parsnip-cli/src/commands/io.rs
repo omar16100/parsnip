@@ -9,7 +9,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use clap::Args;
 use serde::{Deserialize, Serialize};
 
-use crate::commands::not_found::not_found;
+use crate::commands::not_found::refused;
 use crate::view::OutputFormat;
 use crate::{AppContext, Cli};
 use parsnip_core::{Entity, Relation};
@@ -192,7 +192,7 @@ pub async fn run_export(args: &ExportArgs, cli: &Cli, ctx: &AppContext) -> anyho
         match ctx.storage.get_project(&cli.project).await? {
             Some(p) => vec![p],
             None => {
-                return Err(not_found(&format!("Project '{}' not found", cli.project)));
+                return Err(refused(&format!("Project '{}' not found", cli.project)));
             }
         }
     };
