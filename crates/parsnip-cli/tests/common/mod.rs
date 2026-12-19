@@ -197,6 +197,40 @@ pub fn start_daemon(data_dir: &Path, token: Option<&str>) -> Daemon {
     panic!("daemon kept losing the port race. Last stderr:\n{last_log}");
 }
 
+// ── Helpers that more than one test file uses ───────────────────────────────────
+
+/// Add an entity to a project of the local database.
+pub fn add_local(dir: &Path, project: &str, name: &str) {
+    stdout_of(local(dir).args(["-p", project, "entity", "add", name, "--type", "note"]));
+}
+
+/// A "not found" result: exit code 1, the message on stdout, and no `Error:` line.
+pub fn assert_not_found(result: &Finished, message: &str) {
+    assert_eq!(
+        result.code,
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        result.stdout,
+        result.stderr
+    );
+    assert!(
+        result.stdout.contains(message),
+        "stdout must have the message '{message}', got: {}",
+        result.stdout
+    );
+    assert!(
+        !result.stderr.contains("Error:"),
+        "there must be no second error line, got: {}",
+        result.stderr
+    );
+}
+
+/// `--format json` output of a command that must succeed.
+pub fn json_of(cmd: &mut Command) -> serde_json::Value {
+    let out = stdout_of(cmd);
+    serde_json::from_str(&out).unwrap_or_else(|e| panic!("not JSON ({e}): {out}"))
+}
+
 // ── A fake daemon ───────────────────────────────────────────────────────────────
 
 /// One HTTP request that the fake daemon got.

@@ -392,7 +392,7 @@ fn f5_export_to_a_fifo_whose_reader_is_gone_is_an_error() {
         .expect("run mkfifo");
     assert!(made.success());
 
-    let child = local(dir.path())
+    let mut child = local(dir.path())
         .args(["export", "-o"])
         .arg(&fifo)
         .stdout(std::process::Stdio::piped())
@@ -400,8 +400,24 @@ fn f5_export_to_a_fifo_whose_reader_is_gone_is_an_error() {
         .spawn()
         .expect("spawn parsnip");
     // The open for read ends when the child opens the fifo for write. Then the reader
-    // goes away with no read.
-    drop(std::fs::File::open(&fifo).expect("open the fifo"));
+    // goes away with no read. The open is in a thread with a time limit: if the child
+    // stops before it opens the fifo, the open has no end.
+    let (opened_tx, opened_rx) = std::sync::mpsc::channel();
+    let reader_path = fifo.clone();
+    std::thread::spawn(move || {
+        let _ = opened_tx.send(std::fs::File::open(&reader_path).map(drop));
+    });
+    match opened_rx.recv_timeout(std::time::Duration::from_secs(60)) {
+        Ok(opened) => opened.expect("open the fifo"),
+        Err(_) => {
+            let _ = child.kill();
+            let out = child.wait_with_output().unwrap();
+            panic!(
+                "the child did not open the fifo. stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
 
     let out = child.wait_with_output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
