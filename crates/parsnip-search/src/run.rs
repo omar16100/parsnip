@@ -1,13 +1,18 @@
 //! One search function for the CLI, the daemon and the MCP server.
 //!
 //! The three callers had a copy of the mode switch each, and the copies were different.
-//! Now each caller gets its entities and calls [`run_search`], so the results are the same.
+//! Now each caller gets its entities and calls one function, so the results are the same.
+//!
+//! - [`run_search_blocking`] has the mode switch. It has no async part.
+//! - [`run_search`] calls it on the current thread. The CLI uses it: its process does one
+//!   search and has nothing else to do in that time.
+//! - [`run_search_off_thread`] calls it on the blocking thread pool of tokio. The daemon
+//!   uses it: an index build on an async thread stops the other requests for that time.
 
 use parsnip_core::{Entity, SearchMode, SearchQuery};
 
 use crate::error::SearchResult;
 use crate::exact::ExactSearchEngine;
-use crate::traits::SearchEngine;
 
 /// Run a search on `entities` with the engine that `query.mode` selects.
 ///
@@ -25,6 +30,24 @@ use crate::traits::SearchEngine;
 ///
 /// Without the `fulltext` feature, `exact` does the search for `fulltext` and `hybrid`.
 pub async fn run_search(query: &SearchQuery, entities: &[Entity]) -> SearchResult<Vec<Entity>> {
+    run_search_blocking(query, entities)
+}
+
+/// Run [`run_search_blocking`] on the blocking thread pool of tokio.
+///
+/// A server must use this function. The search has no await point: on an async thread it
+/// holds that thread until the index is made and the query is done.
+pub async fn run_search_off_thread(
+    query: SearchQuery,
+    entities: Vec<Entity>,
+) -> SearchResult<Vec<Entity>> {
+    tokio::task::spawn_blocking(move || run_search_blocking(&query, &entities))
+        .await
+        .map_err(|e| crate::error::SearchError::Internal(format!("search task failed: {e}")))?
+}
+
+/// The search of [`run_search`], with no async part. See there for the modes.
+pub fn run_search_blocking(query: &SearchQuery, entities: &[Entity]) -> SearchResult<Vec<Entity>> {
     tracing::debug!(
         mode = ?query.mode,
         entities = entities.len(),
@@ -35,10 +58,10 @@ pub async fn run_search(query: &SearchQuery, entities: &[Entity]) -> SearchResul
     );
 
     let results = match query.mode {
-        SearchMode::Fuzzy => run_fuzzy(query, entities).await?,
-        SearchMode::FullText | SearchMode::Hybrid => run_full_text(query, entities).await?,
+        SearchMode::Fuzzy => run_fuzzy(query, entities),
+        SearchMode::FullText | SearchMode::Hybrid => run_full_text(query, entities)?,
         SearchMode::Exact | SearchMode::Vector => {
-            ExactSearchEngine::new().search(query, entities).await?
+            ExactSearchEngine::new().search_blocking(query, entities)
         }
     };
 
@@ -47,20 +70,18 @@ pub async fn run_search(query: &SearchQuery, entities: &[Entity]) -> SearchResul
 }
 
 #[cfg(feature = "fuzzy")]
-async fn run_fuzzy(query: &SearchQuery, entities: &[Entity]) -> SearchResult<Vec<Entity>> {
-    crate::fuzzy::FuzzySearchEngine::new()
-        .search(query, entities)
-        .await
+fn run_fuzzy(query: &SearchQuery, entities: &[Entity]) -> Vec<Entity> {
+    crate::fuzzy::FuzzySearchEngine::new().search_blocking(query, entities)
 }
 
 #[cfg(not(feature = "fuzzy"))]
-async fn run_fuzzy(query: &SearchQuery, entities: &[Entity]) -> SearchResult<Vec<Entity>> {
+fn run_fuzzy(query: &SearchQuery, entities: &[Entity]) -> Vec<Entity> {
     tracing::warn!("Fuzzy search is not in this build. The exact engine does the search.");
-    ExactSearchEngine::new().search(query, entities).await
+    ExactSearchEngine::new().search_blocking(query, entities)
 }
 
 #[cfg(feature = "fulltext")]
-async fn run_full_text(query: &SearchQuery, entities: &[Entity]) -> SearchResult<Vec<Entity>> {
+fn run_full_text(query: &SearchQuery, entities: &[Entity]) -> SearchResult<Vec<Entity>> {
     use std::borrow::Cow;
     use std::collections::HashSet;
 
@@ -84,13 +105,19 @@ async fn run_full_text(query: &SearchQuery, entities: &[Entity]) -> SearchResult
     };
     let exact = ExactSearchEngine::new();
 
+    // No entity passes the filters: there is no result, and no index is made. An index
+    // costs a writer thread and its memory budget.
+    if filtered.is_empty() {
+        return Ok(Vec::new());
+    }
+
     // No text (a search by tag only): the result is the filtered entities.
     let text = match query.text.as_deref().map(str::trim) {
         Some(text) if !text.is_empty() => text,
         _ => {
             let mut no_text = query.clone();
             no_text.text = None;
-            return exact.search(&no_text, &filtered).await;
+            return Ok(exact.search_blocking(&no_text, &filtered));
         }
     };
 
@@ -104,14 +131,14 @@ async fn run_full_text(query: &SearchQuery, entities: &[Entity]) -> SearchResult
         Ok(outcome) => outcome,
         Err(error) => {
             tracing::warn!("Full-text search failed ({error}). The exact engine does the search.");
-            return exact.search(query, &filtered).await;
+            return Ok(exact.search_blocking(query, &filtered));
         }
     };
 
     // Text with no word (for example `(((`) has no term for the index.
     if outcome.terms == 0 {
         tracing::debug!("The query text has no word. The exact engine does the search.");
-        return exact.search(query, &filtered).await;
+        return Ok(exact.search_blocking(query, &filtered));
     }
     if query.mode != SearchMode::Hybrid {
         return Ok(outcome.hits);
@@ -145,9 +172,9 @@ async fn run_full_text(query: &SearchQuery, entities: &[Entity]) -> SearchResult
 }
 
 #[cfg(not(feature = "fulltext"))]
-async fn run_full_text(query: &SearchQuery, entities: &[Entity]) -> SearchResult<Vec<Entity>> {
+fn run_full_text(query: &SearchQuery, entities: &[Entity]) -> SearchResult<Vec<Entity>> {
     tracing::warn!("Full-text search is not in this build. The exact engine does the search.");
-    ExactSearchEngine::new().search(query, entities).await
+    Ok(ExactSearchEngine::new().search_blocking(query, entities))
 }
 
 #[cfg(test)]
@@ -470,6 +497,71 @@ mod tests {
             names(&results),
             ["full0", "full1", "full2", "full3", "full4", "relearn0", "relearn1"]
         );
+    }
+
+    /// The number of in-memory indexes that this test thread made.
+    fn indexes_made() -> usize {
+        crate::fulltext::IN_MEMORY_INDEXES.with(|count| count.get())
+    }
+
+    /// An index costs a writer thread and its memory. A search that can have no result
+    /// must not make one.
+    #[tokio::test]
+    async fn no_index_is_made_when_no_entity_passes_the_filters() {
+        for mode in INDEX_MODES {
+            let before = indexes_made();
+
+            let no_tag = SearchQuery::new("language")
+                .with_mode(mode)
+                .with_tag("no_such_tag");
+            assert!(run_search(&no_tag, &corpus()).await.unwrap().is_empty());
+            let no_type = SearchQuery::new("language")
+                .with_mode(mode)
+                .with_entity_type("no_such_type");
+            assert!(run_search(&no_type, &corpus()).await.unwrap().is_empty());
+            let no_entities = SearchQuery::new("language").with_mode(mode);
+            assert!(run_search(&no_entities, &[]).await.unwrap().is_empty());
+            // A search with no text needs no index.
+            let tag_only = SearchQuery::empty().with_mode(mode).with_tag("dev");
+            assert_eq!(run_search(&tag_only, &corpus()).await.unwrap().len(), 2);
+
+            assert_eq!(indexes_made(), before, "mode {mode:?}");
+
+            // A search that can have a result makes one index.
+            let found = SearchQuery::new("language").with_mode(mode);
+            assert_eq!(run_search(&found, &corpus()).await.unwrap().len(), 3);
+            assert_eq!(indexes_made(), before + 1, "mode {mode:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn blocking_function_and_off_thread_function_give_the_same_results() {
+        for mode in ALL_MODES {
+            let query = SearchQuery::new("language").with_mode(mode);
+            let inline = run_search(&query, &corpus_fixed()).await.unwrap();
+            let blocking = run_search_blocking(&query, &corpus_fixed()).unwrap();
+            assert_eq!(names(&blocking), names(&inline), "mode {mode:?}");
+        }
+    }
+
+    /// The same three entities for each call (the project id is fixed).
+    fn corpus_fixed() -> Vec<Entity> {
+        let mut entities = corpus();
+        let project = entities[0].project_id.clone();
+        for entity in &mut entities {
+            entity.project_id = project.clone();
+        }
+        entities
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn off_thread_function_runs_the_search_on_a_blocking_thread() {
+        for mode in ALL_MODES {
+            let query = SearchQuery::new("language").with_mode(mode);
+            let expected = run_search_blocking(&query, &corpus_fixed()).unwrap();
+            let off_thread = run_search_off_thread(query, corpus_fixed()).await.unwrap();
+            assert_eq!(off_thread.len(), expected.len(), "mode {mode:?}");
+        }
     }
 
     #[tokio::test]

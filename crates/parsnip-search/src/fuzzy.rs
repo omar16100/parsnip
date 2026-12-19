@@ -74,18 +74,18 @@ impl Default for FuzzySearchEngine {
     }
 }
 
-#[async_trait]
-impl SearchEngine for FuzzySearchEngine {
-    async fn search(&self, query: &SearchQuery, entities: &[Entity]) -> SearchResult<Vec<Entity>> {
+impl FuzzySearchEngine {
+    /// The search with no async part. The async trait method calls it.
+    pub fn search_blocking(&self, query: &SearchQuery, entities: &[Entity]) -> Vec<Entity> {
         let search_text = match &query.text {
             Some(t) if !t.is_empty() => t,
             _ => {
                 // No text query, just filter by other criteria
-                return Ok(entities
+                return entities
                     .iter()
                     .filter(|e| Self::matches_filters(e, query))
                     .cloned()
-                    .collect());
+                    .collect();
             }
         };
 
@@ -103,7 +103,14 @@ impl SearchEngine for FuzzySearchEngine {
         // Sort by score descending
         scored.sort_by_key(|s| std::cmp::Reverse(s.1));
 
-        Ok(scored.into_iter().map(|(e, _)| e).collect())
+        scored.into_iter().map(|(e, _)| e).collect()
+    }
+}
+
+#[async_trait]
+impl SearchEngine for FuzzySearchEngine {
+    async fn search(&self, query: &SearchQuery, entities: &[Entity]) -> SearchResult<Vec<Entity>> {
+        Ok(self.search_blocking(query, entities))
     }
 }
 

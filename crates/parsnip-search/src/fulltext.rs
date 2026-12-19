@@ -16,6 +16,19 @@ use crate::filter::matches_type_and_tags;
 use crate::traits::{Result, SearchEngine, SearchError};
 use parsnip_core::{Entity, ProjectId, SearchQuery};
 
+/// The memory budget of the writer of the in-memory index, in bytes. This is the minimum
+/// that tantivy accepts. The index is made for one query and holds the entities of one
+/// search, so a larger budget (it was 50 MB for each query) only costs memory.
+pub const IN_MEMORY_WRITER_BUDGET_BYTES: usize = 15_000_000;
+
+#[cfg(test)]
+thread_local! {
+    /// The number of in-memory indexes that this thread made. Tests use it to prove that
+    /// a search made no index.
+    pub(crate) static IN_MEMORY_INDEXES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// The largest part of a query text that the index reads, in characters. The rest is cut.
 pub const MAX_QUERY_CHARS: usize = 2_000;
 
@@ -108,8 +121,11 @@ impl FullTextSearchEngine {
         // With more threads the segment of a document changes from run to run, and with
         // it the order of the hits that have an equal score.
         let writer = index
-            .writer_with_num_threads(1, 50_000_000)
+            .writer_with_num_threads(1, IN_MEMORY_WRITER_BUDGET_BYTES)
             .map_err(|e| SearchError::Index(e.to_string()))?;
+
+        #[cfg(test)]
+        IN_MEMORY_INDEXES.with(|count| count.set(count.get() + 1));
 
         Ok(Self {
             index,
@@ -428,6 +444,25 @@ mod tests {
         .unwrap();
         let results = engine.search(&query, &[entity]).await.unwrap();
         assert_eq!(results.len(), 1);
+    }
+
+    /// The in-memory index uses the smallest memory budget that tantivy accepts. A
+    /// budget below it is an error, so this test fails if a new tantivy has a new minimum.
+    #[test]
+    fn in_memory_writer_has_the_minimum_memory_budget() {
+        assert_eq!(IN_MEMORY_WRITER_BUDGET_BYTES, 15_000_000);
+
+        let mut schema_builder = Schema::builder();
+        schema_builder.add_text_field("name", TEXT);
+        let index = Index::create_in_ram(schema_builder.build());
+        let below: tantivy::Result<IndexWriter> =
+            index.writer_with_num_threads(1, IN_MEMORY_WRITER_BUDGET_BYTES - 1);
+        assert!(
+            below.is_err(),
+            "tantivy accepted a budget below the constant"
+        );
+
+        FullTextSearchEngine::in_memory().expect("the minimum budget is accepted");
     }
 
     fn indexed(entities: &[Entity]) -> FullTextSearchEngine {

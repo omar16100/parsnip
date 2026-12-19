@@ -59,9 +59,9 @@ impl Default for ExactSearchEngine {
     }
 }
 
-#[async_trait]
-impl SearchEngine for ExactSearchEngine {
-    async fn search(&self, query: &SearchQuery, entities: &[Entity]) -> Result<Vec<Entity>> {
+impl ExactSearchEngine {
+    /// The search with no async part. The async trait method calls it.
+    pub fn search_blocking(&self, query: &SearchQuery, entities: &[Entity]) -> Vec<Entity> {
         let mut results: Vec<Entity> = entities
             .iter()
             .filter(|entity| Self::matches_query(entity, query))
@@ -78,7 +78,14 @@ impl SearchEngine for ExactSearchEngine {
             results = Vec::new();
         }
 
-        Ok(results)
+        results
+    }
+}
+
+#[async_trait]
+impl SearchEngine for ExactSearchEngine {
+    async fn search(&self, query: &SearchQuery, entities: &[Entity]) -> Result<Vec<Entity>> {
+        Ok(self.search_blocking(query, entities))
     }
 }
 

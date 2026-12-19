@@ -641,3 +641,71 @@ async fn no_first_token_and_a_correct_fallback_is_accepted() {
         .unwrap();
     assert!(remote.health_check().await.unwrap());
 }
+
+/// The index build and the search of the daemon run on a blocking thread. On the async
+/// thread they stopped all other requests of the daemon for the time of the search.
+#[tokio::test]
+async fn daemon_search_does_not_block_the_async_thread() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryStorage::new());
+    let project = backend.get_or_create_project("default").await.unwrap();
+    for i in 0..3000 {
+        let mut entity = Entity::new(project.id.clone(), format!("entity_{i:04}"), "note");
+        entity.add_observation(format!(
+            "kernel notes number {i} about scheduling and memory"
+        ));
+        backend.save_entity(&entity).await.unwrap();
+    }
+    let server = McpServer::new(backend);
+
+    // This test has one async thread. A task that counts time can only run while the
+    // search is not on that thread.
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let ticker = {
+        let ticks = ticks.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                ticks.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+    };
+
+    let query = parsnip_core::SearchQuery::new("kernel")
+        .with_mode(parsnip_core::SearchMode::Hybrid)
+        .in_project(project.id.clone());
+    let requests = [
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "search/query",
+            "params": {"query": query}
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "search_knowledge", "arguments": {
+                "projectId": "default", "query": "kernel", "searchMode": "hybrid"
+            }}
+        }),
+    ];
+    for request in requests {
+        let method = request["method"].as_str().unwrap().to_string();
+        let request: parsnip_mcp::transport::JsonRpcRequest =
+            serde_json::from_value(request).unwrap();
+
+        let before = ticks.load(Ordering::SeqCst);
+        let response = server.handle_request_public(request).await;
+        let during = ticks.load(Ordering::SeqCst) - before;
+
+        let response = serde_json::to_value(&response).unwrap();
+        assert!(
+            response.get("error").is_none_or(|e| e.is_null()),
+            "{response}"
+        );
+        assert!(
+            during >= 2,
+            "{method}: the time task ran {during} times during the search, so the search \
+             was on the async thread"
+        );
+    }
+    ticker.abort();
+}

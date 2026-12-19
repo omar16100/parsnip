@@ -23,7 +23,7 @@ pub mod vector;
 pub use error::{SearchError, SearchResult};
 pub use exact::ExactSearchEngine;
 pub use filter::matches_type_and_tags;
-pub use run::run_search;
+pub use run::{run_search, run_search_blocking, run_search_off_thread};
 pub use traits::{SearchEngine, SearchHit};
 
 #[cfg(feature = "fuzzy")]

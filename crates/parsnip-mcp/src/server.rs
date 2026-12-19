@@ -7,7 +7,7 @@ use parsnip_core::{
     validate_tag, validate_traversal_depth, Direction, Entity, Project, Relation, SearchMode,
     SearchQuery, TraversalEngine, TraversalQuery, MAX_TRAVERSAL_DEPTH,
 };
-use parsnip_search::run_search;
+use parsnip_search::run_search_off_thread;
 use parsnip_storage::remote::{StorageDispatcher, STORAGE_ERROR_CODE};
 use parsnip_storage::StorageBackend;
 use serde::{Deserialize, Serialize};
@@ -156,8 +156,9 @@ impl<S: StorageBackend + ?Sized + Send + Sync + 'static> McpServer<S> {
             Err(e) => return JsonRpcResponse::error(id, -32000, format!("Storage error: {e}")),
         };
 
-        // The same function as the local CLI path, so the two cannot differ.
-        let results = run_search(&query, &entities).await;
+        // The same search as the local CLI path, so the two cannot differ. It runs on a
+        // blocking thread: the index build must not hold an async thread of the daemon.
+        let results = run_search_off_thread(query, entities).await;
 
         match results {
             Ok(mut results) => {
@@ -336,8 +337,9 @@ impl<S: StorageBackend + ?Sized + Send + Sync + 'static> McpServer<S> {
             query = query.with_pagination(page, args.page_size.unwrap_or(100));
         }
 
-        // Perform search. The same function as the CLI and the `search/query` RPC.
-        let results = run_search(&query, &entities).await;
+        // Perform search. The same search as the CLI and the `search/query` RPC, on a
+        // blocking thread.
+        let results = run_search_off_thread(query, entities).await;
 
         match results {
             Ok(entities) => {
