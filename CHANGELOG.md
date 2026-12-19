@@ -9,6 +9,134 @@ share one version.
 
 ## [Unreleased]
 
+## [0.3.0] - Unreleased
+
+This version changes the results of the CLI for programs that read its exit code and its
+output: scripts and coding agents. An audit of the `parsnip` calls that coding agents make
+found the defects. The plan is in `docs/19122026_agent_cli_defects_plan.md`.
+
+Behaviour changes. Read these before you upgrade a script or the instructions of an agent:
+
+- Exit codes. A "not found" result gives exit code 1 (it was 0). The message stays on
+  stdout with the same text, for example `Entity 'x' not found in project 'default'`. This
+  applies to `entity get`, `entity observe`, `entity update`, `entity delete`,
+  `relation add`, `relation delete`, `relation traverse`, `relation find-path`,
+  `project use`, `project delete`, `project stats` and `export`.
+- `entity add`. When an entity with the name is in the project, the command changes
+  nothing and gives exit code 1 (it replaced the entity with no message). Use
+  `entity observe` to add an observation, or `entity add --replace` to replace.
+- Search default. `search` uses `--mode hybrid` when there is no `--mode` (it was `exact`).
+  The `hybrid` and `fulltext` results are in rank order, best match first.
+- Read commands on a project that does not exist. They do not create the project. `search`,
+  `entity list` and `relation list` print their empty result, print
+  `Project 'x' does not exist.` on stderr and give exit code 0. The other commands give the
+  "not found" result with exit code 1. `export` of a project that does not exist gives
+  exit code 1.
+
+### Added
+
+- `entity add --replace` replaces an entity that has the same name (C3).
+- A "not found" result for an entity names the other projects that have an entity with
+  that name, on a second stdout line: `Found in project: X (use -p X)` or
+  `Found in projects: A, B (use -p NAME)` (C1).
+- `search --all-projects` shows the project of each result in the table:
+  `name (type) [tags] @project`. The JSON output of `search` has a `project` field in each
+  result, and the CSV output has a new last column `project`. A search in one project keeps
+  its table (C5).
+- Token file for remote clients. The client token sources are, in this order:
+  `--auth-token`, `PARSNIP_AUTH_TOKEN`, the file in `PARSNIP_AUTH_TOKEN_FILE`, the file in
+  the new config key `auth_token_file`. The file content is trimmed. A token file that is
+  empty or that cannot be read is an error when it is the selected source (C8).
+- One retry with the file token. When the daemon answers HTTP 401, and the token came from
+  `PARSNIP_AUTH_TOKEN`, and the host of the server URL is `127.0.0.1`, `::1` or
+  `localhost`, and a token file gives a different token, the client sends the request a
+  second time with the file token and keeps that token. There is no retry for a token from
+  `--auth-token` and no retry for a different host, so the local secret does not go to a
+  different host (C8).
+- `parsnip config get`, `set` and `list` have the key `auth_token_file` (C8).
+- MCP tool `search_knowledge`: the `searchMode` list has `fulltext` and `hybrid`. The
+  server accepted these values before; the schema did not list them (C4).
+- Library API. `parsnip-search`: `run_search`, `matches_type_and_tags`,
+  `FullTextSearchEngine::index_all`, `FullTextSearchEngine::query_ranked` and
+  `FullTextOutcome`. `parsnip-storage`: `RemoteStorage::connect_with_fallback`,
+  `HttpTransport::with_fallback_token` and `remote::client::is_loopback_url`.
+  `parsnip-core`: `ValidationError::EmptyProjectName` and
+  `ValidationError::ProjectNameWhitespace`.
+
+### Changed
+
+- "Not found" results give exit code 1, and `export` of a project that does not exist
+  gives exit code 1. There is no second `Error:` line (C1).
+- `entity add` does not replace an entity. It prints `Entity 'x' already exists in
+  project 'p'. Use 'parsnip entity observe' to add an observation, or --replace to replace
+  it.` on stdout and gives exit code 1. The MCP tool `create_entities` does not change: it
+  replaces an entity that has the same name, as before (C3).
+- `search --mode` accepts only `exact`, `fuzzy`, `fulltext` and `hybrid`. A different value
+  is a usage error with exit code 2 (it gave `exact` results). The default is `hybrid`.
+  `SearchMode::default()` in `parsnip-core` stays `exact`, so an MCP client that sends no
+  `searchMode` gets the same results as before (C4).
+- `hybrid` uses the full-text index, and uses the exact engine when the query parser
+  reports an error, when the parsed query is empty or when the index gives no hit. Thus a
+  part of a word (`propcash` for `propcashflow_note`) gives a result. `fulltext` uses the
+  exact engine only when the query parser reports an error (C4).
+- `hybrid` and `fulltext` results keep the rank order of the index. Results with an equal
+  score keep the order of the storage. Before, all results had the order of the
+  storage (C4).
+- The CLI, the daemon RPC `search/query` and the MCP tool `search_knowledge` call one
+  function, `parsnip_search::run_search`, so they give the same results (C4).
+- The type filter and the tag filter ignore case in all search modes. In `fuzzy` they were
+  case-sensitive (C4).
+- Only `entity add`, `project create` and `import` create a project. `search`,
+  `entity list/get/observe/update/delete`, `relation add/delete/list/traverse/find-path`,
+  `project stats/use/delete` and `export` look for the project and do not create it (C6).
+- Project names. A new project cannot have an empty name or a name with whitespace at the
+  start or the end. The check runs where a project is made: `project create`,
+  `entity add` to a new project, `import`, and the storage RPC
+  `storage/get_or_create_project` of the daemon (thus also the MCP tools). Lookup and
+  delete have no check, so `project delete "" --force` removes such a project from an old
+  database. `import` checks all project names before it writes (C7).
+- The MCP tool `create_entities` gets the project name check from the storage dispatcher.
+  Its message for a name that is too long now starts with `Project error:` (C7).
+- The message for a token that the daemon refuses also names `PARSNIP_AUTH_TOKEN_FILE` and
+  `auth_token_file`. An empty `PARSNIP_AUTH_TOKEN` is the same as no variable for a
+  client (C8).
+- `FullTextSearchEngine::search` with no query text gives the entities that pass the type
+  and tag filters (it gave no entity). It uses the tolerant query parser and does not
+  return `SearchError::Query` for text such as `foo:bar`. `HybridSearchEngine` and the
+  full-text engine identify a result by project and name, not by name only (C4).
+- Breaking for library users: `ValidationError` has two new variants, and
+  `validate_project_name` refuses an empty name and whitespace at the start or the end.
+
+### Fixed
+
+- Text that starts with a hyphen gave a usage error. `entity add --obs/-o`,
+  `entity update --add-obs`, the content of `entity observe` and the query of `search`
+  accept such text, for example `-o "--seat 12A is taken"` (C2).
+- `--type` and `--tag` had no effect with `--mode hybrid` and `--mode fulltext`. The
+  filters apply before the index is made (C4).
+- `search --tag x` with no query text gave no result with `--mode hybrid` and
+  `--mode fulltext` (C4).
+- A query with `:`, `(`, `"` or `[` failed with a parser error in `hybrid` and `fulltext`,
+  for example `foo:bar`, `a (b` and `c++ [x]` (C4).
+- The full-text engine identified a hit by its name only. An entity with the same name in
+  a different project was a result also when its text did not match. A hit now has the
+  key (project, name). A search in all projects showed such entities with no project
+  (C4, C5).
+- A read command with a new `-p` name created that project. A typing error in the name
+  left an empty project in the database (C6).
+- `search` looked for its project two times (C6).
+- `parsnip export | head -1` stopped with a panic (the release build ends with an abort
+  signal), and `parsnip search x --all-projects | head -1` printed `Error: Broken pipe`
+  with exit code 1. A closed pipe on stdout now ends the command with exit code 0 and no
+  error text (C9).
+- `entity delete NAME --force` printed `Deleted entity` for an entity that does not exist.
+  It gives the "not found" result with exit code 1 (C10).
+- `relation delete` printed `Deleted relation` for a relation that does not exist. It
+  prints `Relation 'a -[t]-> b' not found in project 'p'` and gives exit code 1 (C10).
+- `cargo check -p parsnip-cli --no-default-features` did not compile (no storage feature).
+  Such a build compiles now, and a command that needs the local database gives an error
+  that names the `redb` and `sqlite` features.
+
 ## [0.2.0] - 2026-09-27
 
 Install with `cargo install parsnip-cli` (the binary is `parsnip`; the crates.io crate

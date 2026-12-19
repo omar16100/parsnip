@@ -341,6 +341,24 @@ mod tests {
         }
     }
 
+    /// The old full-text path kept only the names of the hits, so the entity with the
+    /// same name in a different project was a result also when its text did not match.
+    #[tokio::test]
+    async fn same_name_in_a_different_project_is_not_a_result_when_its_text_does_not_match() {
+        let first = ProjectId::new();
+        let second = ProjectId::new();
+        let entities = vec![
+            entity(&first, "shared", "note", &["kernel notes"]),
+            entity(&second, "shared", "note", &["garden notes"]),
+        ];
+        for mode in INDEX_MODES {
+            let query = SearchQuery::new("kernel").with_mode(mode);
+            let results = run_search(&query, &entities).await.unwrap();
+            assert_eq!(results.len(), 1, "mode {mode:?}");
+            assert_eq!(results[0].project_id, first, "mode {mode:?}");
+        }
+    }
+
     #[tokio::test]
     async fn filter_selects_the_project_copy_that_has_the_tag() {
         let first = ProjectId::new();

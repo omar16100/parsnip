@@ -19,7 +19,7 @@ pub enum ProjectCommands {
     List,
     /// Create a new project
     Create {
-        /// Project name
+        /// Project name. Not empty, and no whitespace at the start or the end
         name: String,
         /// Project description
         // No short form: -d is taken by the global --data-dir.

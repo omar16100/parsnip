@@ -61,7 +61,7 @@ the single-machine, no-daemon mode, and it is still the default when nothing is 
 | Daemon (`parsnip serve --transport sse`) | Same binary, axum, multi-thread tokio runtime | Sole database owner; serves `tools/*`, `storage/*`, `search/query` |
 | Database | redb file `parsnip.redb` (or `parsnip.sqlite` with the `sqlite` feature) in the data directory | Entities, relations, projects |
 | Search | In-process library (`parsnip-search`): exact, nucleo fuzzy, tantivy full-text built in memory per query | Runs wherever the data is: in the CLI locally, in the daemon remotely |
-| Config | `~/.parsnip/config.toml` (or `$XDG_CONFIG_HOME/parsnip/`) | Only `server_url` is read at runtime |
+| Config | `~/.parsnip/config.toml` (or `$XDG_CONFIG_HOME/parsnip/`) | `server_url` and `auth_token_file` are read at runtime, the second one only by a remote client |
 
 ## Components
 
@@ -70,9 +70,9 @@ the single-machine, no-daemon mode, and it is still the default when nothing is 
 | `parsnip-core` | Domain types (Entity, Relation, Project, SearchQuery), traversal, validation limits |
 | `parsnip-storage` | `StorageBackend` trait and its implementations: redb, sqlite, memory, and remote |
 | `parsnip-storage::remote` | The storage RPC. `protocol` (wire format), `dispatch` (server side), `client` (`RemoteStorage`) |
-| `parsnip-search` | Exact, fuzzy and full-text (tantivy) search engines |
+| `parsnip-search` | Exact, fuzzy and full-text (tantivy) search engines; `run_search` (the one mode switch) and `matches_type_and_tags` (the one type and tag filter) |
 | `parsnip-mcp` | MCP server: tool surface, JSON-RPC transport, SSE/HTTP router; hosts the storage dispatcher |
-| `parsnip-cli` | Command surface, output, config; chooses local or remote storage at runtime |
+| `parsnip-cli` | Command surface, output, config; chooses local or remote storage at runtime; selects the client token (`auth`); gives the exit code (`exit`) |
 
 ### Why remoting happens at the storage trait
 
@@ -118,10 +118,30 @@ The proxy never opens the database, which is what stops it from taking the lock.
 
 **Search**
 ```
-remote: RemoteStorage::search → search/query → daemon picks the engine → Vec<Entity>
-local:  fetch entities → engine chosen in-process → Vec<Entity>
+remote CLI: RemoteStorage::search → search/query → daemon fetches entities → run_search
+local CLI:  fetch entities → run_search
+MCP tool:   search_knowledge → fetch entities → run_search
 ```
-Both paths render through the same function, so their output is identical.
+`parsnip_search::run_search` has the mode switch, so the three callers cannot give
+different results. The caller applies the project scope. For `fulltext` and `hybrid`,
+`run_search` applies the type and tag filters, makes the tantivy index in memory from the
+filtered entities, and gives the hits in rank order with the key (project id, entity
+name). `hybrid` uses the exact engine when the tolerant query parser reports an error,
+when the parsed query is empty or when there is no hit. `fulltext` uses the exact engine
+only when the parser reports an error. The CLI default mode is `hybrid`;
+`SearchMode::default()` stays `exact` for MCP clients.
+
+The local and the remote CLI path render through the same function, so their output is identical.
+
+**Client token** (remote CLI command and MCP stdio proxy)
+```
+--auth-token → PARSNIP_AUTH_TOKEN → file in PARSNIP_AUTH_TOKEN_FILE → file in config key auth_token_file
+   → RemoteStorage::connect_with_fallback(url, token, fallback) → HttpTransport
+HTTP 401 → one retry with the fallback token → that token stays for the process
+```
+The fallback is the file token. It is set only when the first token came from
+`PARSNIP_AUTH_TOKEN`, the host of the URL is loopback, and the file gives a different
+token. The server role (`serve --transport sse`) does not read a token file.
 
 ## Cross-cutting decisions
 
@@ -141,9 +161,24 @@ Both paths render through the same function, so their output is identical.
   several processes may open at once, overrides the method with `INSERT OR IGNORE` plus a
   read-back so it is atomic across processes too.
 - **Validation.** The dispatcher enforces batch-size limits, which bound per-request memory
-  on a shared daemon. It deliberately does not enforce name and observation lengths, because
-  the local path does not either, and diverging would make remote mode reject data local
-  mode accepts.
+  on a shared daemon. It deliberately does not enforce entity name and observation lengths,
+  because the local path does not either, and diverging would make remote mode reject data
+  local mode accepts. Project names are different: `validate_project_name` (not empty, no
+  whitespace at the start or the end, 64 characters maximum) runs where a project is made.
+  That is `StorageDispatcher::get_or_create_project` on the daemon and
+  `AppContext::project_for_create` in the CLI, so local and remote mode agree. Lookup and
+  delete have no name check, so a project with an old invalid name stays usable.
+- **Read commands do not create a project.** Only `entity add`, `project create` and
+  `import` resolve a project through `get_or_create_project`. All other CLI commands use
+  `StorageBackend::get_project` (`AppContext::find_project_id`). The MCP tool surface is
+  not changed: its tools still resolve a project through the dispatcher.
+- **Exit codes.** A handler that printed a "not found" or "already exists" message returns
+  `SilentExit(1)`. `main` changes it into the exit code and prints no `Error:` line. These
+  messages are on stdout, because agents frequently hide stderr. A write error for a closed
+  stdout pipe (`io::ErrorKind::BrokenPipe`) ends the process with exit code 0 and no text.
+  The handlers write with `outln!`, which returns the error; `println!` panics, and the
+  release profile has `panic = "abort"`. `SIGPIPE` keeps the action of the Rust runtime
+  (ignore): the default action can stop the daemon.
 - **Two body limits.** `RequestBodyLimitLayer` and axum's `DefaultBodyLimit` are enforced
   independently; both are set to 32MB. Clients also chunk batches.
 - **The SSE broadcast** is filtered to MCP methods. It is the only delivery path to `/sse`
@@ -159,6 +194,11 @@ Both paths render through the same function, so their output is identical.
   `Host` headers (DNS-rebinding guard). The bind host is resolved first and must be
   loopback-only unless `--allow-remote` and a token are given. Transport is plain HTTP
   unless fronted by TLS (`remote-tls` on clients); clients never follow redirects.
+  A client can also read its token from a file (`PARSNIP_AUTH_TOKEN_FILE`, config key
+  `auth_token_file`). After HTTP 401 the client tries the file token one time, only for a
+  token from `PARSNIP_AUTH_TOKEN` and only for a loopback URL; `HttpTransport` makes the
+  loopback check again, so the local secret does not go to a different host. A 401 means
+  that the daemon did not run the request, so the second try cannot apply a change two times.
 - **Untrusted query input.** `search/query` deserializes a `SearchQuery` from the network,
   so engines use `Pagination::limit()`/`offset()` (clamped, saturating) rather than the raw
   fields; a zero page size used to panic tantivy and, with `panic = "abort"`, kill the daemon.
@@ -175,3 +215,4 @@ Both paths render through the same function, so their output is identical.
 |---|---|
 | 28 Jul 2026 | Remote client mode: storage RPC (`storage/*`, `search/query`), `RemoteStorage`, runtime storage selection, daemon as sole database owner. |
 | 27 Sep 2026 | MCP tool surface, MCP proxies, `project create` and `import` resolve projects through the same atomic path as the storage RPC; `save_project` cannot rebind a name. Constant-time token check, hidden in help, empty token refused, no-token warning and loopback `Host` guard; bind host resolved and vetted before storage opens; no client redirects. Pagination clamped for network input; multi-project search scope honoured; `search/query` not broadcast. Format checked before mutations. SQLite project creation atomic across processes. Logs to stderr (no ANSI codes when not a terminal); `--local` overrides an exported `PARSNIP_SERVER`. MSRV 1.85. |
+| 20 Dec 2026 | Agent CLI defects (0.3.0): one search function (`run_search`) for the CLI, `search/query` and `search_knowledge`, with one type and tag filter; CLI default mode `hybrid`. Read commands do not create a project. Project name check where a project is made (CLI and dispatcher). Client token file sources and one retry after HTTP 401 on loopback. Exit code 1 for "not found" through `SilentExit`; a closed stdout pipe gives exit code 0. |

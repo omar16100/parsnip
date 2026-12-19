@@ -1159,7 +1159,7 @@
         </div>
         <div class="search-card">
           <h4>Hybrid</h4>
-          <p>Accepted; currently runs the full-text engine</p>
+          <p>Full-text ranking, then exact when full-text finds nothing. The CLI default from 0.3.0</p>
         </div>
       </div>
     </div>
@@ -1218,7 +1218,7 @@
             <li><code>--mode exact</code>: substring match</li>
             <li><code>--mode fuzzy</code>: typo-tolerant</li>
             <li><code>--mode fulltext</code>: BM25 ranking</li>
-            <li><code>--mode hybrid</code>: currently full-text</li>
+            <li><code>--mode hybrid</code>: full-text, then exact (default from 0.3.0)</li>
             <li><code>--all-projects</code>: cross-project</li>
           </ul>
         </div>
@@ -1403,7 +1403,7 @@
         <div class="faq-item">
           <button class="faq-question" role="button" aria-expanded="false" aria-controls="faq-8" id="faq-btn-8">What's the difference between search modes?</button>
           <div class="faq-answer" id="faq-8" role="region" aria-labelledby="faq-btn-8">
-            <p><strong>Exact</strong>: substring match. <strong>Fuzzy</strong>: typo-tolerant (nucleo matcher). <strong>Fulltext</strong>: BM25 relevance ranking. <strong>Hybrid</strong>: accepted, currently runs the full-text engine.</p>
+            <p><strong>Exact</strong>: substring match. <strong>Fuzzy</strong>: typo-tolerant (nucleo matcher). <strong>Fulltext</strong>: BM25 relevance ranking. <strong>Hybrid</strong>: full-text ranking, then exact when full-text finds nothing. From 0.3.0 it is the default of <code>parsnip search</code>; in 0.2.0 the default was exact and hybrid ran the full-text engine.</p>
           </div>
         </div>
         <div class="faq-item">

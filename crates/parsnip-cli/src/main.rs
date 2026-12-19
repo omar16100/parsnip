@@ -34,7 +34,7 @@ use parsnip_storage::remote::client::RemoteStorage;
     about = "Memory management platform for AI assistants"
 )]
 pub struct Cli {
-    /// Project namespace
+    /// Project namespace. Only `entity add`, `project create` and `import` create it
     #[arg(short, long, default_value = "default", global = true)]
     pub project: String,
 
@@ -160,7 +160,37 @@ pub struct AppContext {
     pub remote: Option<Arc<RemoteStorage>>,
 }
 
+/// Open the local database of this build. One function for each storage feature, so
+/// that a build with no storage feature (`--no-default-features`) also compiles.
+#[cfg(feature = "redb")]
+fn open_local_storage(data_dir: &Path) -> anyhow::Result<Arc<Storage>> {
+    create_secure_dir(data_dir)?;
+    let db_path = data_dir.join("parsnip.redb");
+    tracing::debug!("Using ReDB database at: {:?}", db_path);
+    let storage = RedbStorage::open(&db_path).map_err(|e| explain_lock_error(e, &db_path))?;
+    Ok(Arc::new(storage))
+}
+
+#[cfg(all(feature = "sqlite", not(feature = "redb")))]
+fn open_local_storage(data_dir: &Path) -> anyhow::Result<Arc<Storage>> {
+    create_secure_dir(data_dir)?;
+    let db_path = data_dir.join("parsnip.sqlite");
+    tracing::debug!("Using SQLite database at: {:?}", db_path);
+    Ok(Arc::new(SqliteStorage::open(&db_path)?))
+}
+
+/// A build with no storage feature has no local database. `config` and `completions`
+/// work, and with the `remote` feature all commands work against a daemon.
+#[cfg(not(any(feature = "redb", feature = "sqlite")))]
+fn open_local_storage(_data_dir: &Path) -> anyhow::Result<Arc<Storage>> {
+    anyhow::bail!(
+        "This build has no local storage backend. Build parsnip with the `redb` or the \
+         `sqlite` feature."
+    )
+}
+
 /// Create directory with secure permissions (0700 on Unix)
+#[cfg(any(feature = "redb", feature = "sqlite"))]
 fn create_secure_dir(path: &Path) -> std::io::Result<()> {
     if path.exists() {
         return Ok(());
@@ -215,22 +245,7 @@ impl AppContext {
             }
         }
 
-        let data_dir = cli.data_dir();
-        create_secure_dir(&data_dir)?;
-
-        #[cfg(feature = "redb")]
-        let storage = {
-            let db_path = data_dir.join("parsnip.redb");
-            tracing::debug!("Using ReDB database at: {:?}", db_path);
-            RedbStorage::open(&db_path).map_err(|e| explain_lock_error(e, &db_path))?
-        };
-
-        #[cfg(all(feature = "sqlite", not(feature = "redb")))]
-        let storage = {
-            let db_path = data_dir.join("parsnip.sqlite");
-            tracing::debug!("Using SQLite database at: {:?}", db_path);
-            SqliteStorage::open(&db_path)?
-        };
+        let storage = open_local_storage(&cli.data_dir())?;
 
         // Full-text search is built on demand by the search command, not here.
         //
@@ -244,7 +259,7 @@ impl AppContext {
         // was providing freshness rather than reuse.
 
         Ok(Self {
-            storage: Arc::new(storage),
+            storage,
             #[cfg(feature = "remote")]
             remote: None,
         })

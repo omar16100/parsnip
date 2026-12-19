@@ -16,6 +16,28 @@
 
 ## In Progress
 
+### CLI defects found in agent use (branch `fix/agent-cli-defects`)
+Plan: [docs/19122026_agent_cli_defects_plan.md](docs/19122026_agent_cli_defects_plan.md). An audit of 1,679 agent calls found
+that 13.5% failed, mostly from exit code 0 on "not found", silent replace in `entity add`, hyphen values and project scope.
+Tests are in `crates/parsnip-cli/tests/agent_usability.rs`; the shared helpers are in `crates/parsnip-cli/tests/common/mod.rs`.
+
+- [x] C1 "not found" on stdout with exit code 1 and a project hint (`3e0b307`)
+- [x] C2 hyphen values for `--obs`, `--add-obs`, the `observe` content and the `search` query (`0987142`)
+- [x] C3 `entity add` fails when the entity exists; `--replace` (`1ca6909`)
+- [x] C4 search: `--mode` value list, default `hybrid`, filters in `hybrid` and `fulltext`, tolerant parser, rank order, one `run_search` (`89855dc`)
+- [x] C5 `search --all-projects` shows the project of each result (`686fa20`)
+- [x] C6 read commands do not create a project (`2b32b47`)
+- [x] C7 project name checks (`dd31b82`)
+- [x] C8 token file with one retry (`fec2489`)
+- [x] C9 closed pipe gives exit code 0 (`10c55f8`)
+- [x] C10 `entity delete --force` and `relation delete` on a thing that does not exist (`30add88`)
+- [x] C11 version 0.3.0, CHANGELOG, README, llms.txt, site text, c4model; `--no-default-features` build compiles
+- [ ] Not done: push, pull request, release 0.3.0 (set the CHANGELOG date and add the `[0.3.0]` link), install the new binary, restart the daemon
+- [ ] Follow-up: `search --limit` above 100 gives 100 results at most (default page size of the engines)
+- [ ] Follow-up: MCP read tools (`read_graph`, `search_knowledge` with `projectId`) still create a project
+- [ ] Follow-up: `entity delete` and `project delete` with no `--force`, and `search` with no query, give exit code 0
+- [ ] Follow-up: decide if `search --unknown-flag` must be a usage error (it is a text query now)
+
 ### Remote client mode (branch `feat/remote-client-mode`)
 Plan: [docs/28072026_remote_mode_plan.md](docs/28072026_remote_mode_plan.md). Fixes the redb exclusive-lock problem
 (`Database already open`) by letting one daemon own the DB and everything else reach it over HTTP.

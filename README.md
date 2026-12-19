@@ -37,7 +37,7 @@ Parsnip is a single-binary graph database designed to store durable facts as **e
 
 - **Local-first**: works offline, and by default your data stays on your machine. [Remote mode](#remote-mode) is opt-in.
 - **Graph-native**: store knowledge as entities, relations, and observations.
-- **Search modes**: exact, fuzzy (typo-tolerant) and full-text (BM25). `hybrid` is accepted and currently runs full-text.
+- **Search modes**: exact, fuzzy (typo-tolerant), full-text (BM25) and hybrid. From 0.3.0 `hybrid` is the default: it uses the full-text index, then the exact engine when the index finds nothing. In 0.2.0 the default was `exact` and `hybrid` ran full-text.
 - **Cross-project search**: query across all projects without mixing namespaces.
 - **MCP integration**: 13 tools for AI assistants via the Model Context Protocol.
 - **Graph traversal**: BFS traversal, Dijkstra shortest path, filters by entity and relation type.
@@ -143,13 +143,16 @@ parsnip -p work export -o backup.json
 | `-q, --quiet` | Only log errors (command output is unchanged) |
 | `--server <URL>` | Use a parsnip daemon instead of the local database (env `PARSNIP_SERVER`) |
 | `--local` | Use the local database for this command, overriding any server setting |
-| `--auth-token <TOKEN>` | Bearer token for the daemon (env `PARSNIP_AUTH_TOKEN`) |
+| `--auth-token <TOKEN>` | Bearer token for the daemon (env `PARSNIP_AUTH_TOKEN`). From 0.3.0 a client with no token here reads it from a [token file](#remote-mode) |
 
 ### Entity Commands
 
 ```bash
 # Create entity with observations and tags
 parsnip entity add <NAME> -t <TYPE> -o "observation" --tag tag1 --tag tag2
+
+# Replace an entity that has the same name (0.3.0 and later)
+parsnip entity add <NAME> -t <TYPE> -o "observation" --replace
 
 # List entities with filters
 parsnip entity list [--type <TYPE>] [--tag <TAG>] [--limit <N>]
@@ -160,9 +163,16 @@ parsnip entity get <NAME>
 # Add observation to existing entity
 parsnip entity observe <NAME> "new fact"
 
+# Add observations and tags, remove tags, set the type
+parsnip entity update <NAME> [--add-obs "fact"] [--add-tag <TAG>] [--remove-tag <TAG>] [--set-type <TYPE>]
+
 # Delete entity
 parsnip entity delete <NAME> [--force]
 ```
+
+From 0.3.0, `entity add` does not replace an entity. When the name is in the project, the command prints `Entity 'x' already exists in project 'p'. ...`, changes nothing and gives exit code 1. Use `entity observe` to add an observation, or `--replace` to replace the entity. In 0.2.0, `entity add` replaced the entity with no message.
+
+From 0.3.0, the text of `-o`, of `--add-obs` and of `entity observe` can start with a hyphen, for example `-o "--seat 12A is taken"`.
 
 ### Relation Commands
 
@@ -194,12 +204,13 @@ parsnip search <QUERY>
 parsnip search <QUERY> --mode exact      # Substring match
 parsnip search <QUERY> --mode fuzzy      # Typo-tolerant
 parsnip search <QUERY> --mode fulltext   # BM25 ranking
-parsnip search <QUERY> --mode hybrid     # Currently the same as fulltext
+parsnip search <QUERY> --mode hybrid     # Full-text, then exact (default from 0.3.0)
 
-# Filter by tags
+# Filter by tags and by type
 parsnip search --tag engineer --tag senior
+parsnip search <QUERY> --type person --tag engineer
 
-# Cross-project search
+# Cross-project search (0.3.0 and later: each result shows its project)
 parsnip search <QUERY> --all-projects
 
 # Limit results (default 100)
@@ -225,6 +236,27 @@ parsnip project stats
 # Delete project
 parsnip project delete <NAME> [--force]
 ```
+
+From 0.3.0, only `entity add`, `project create` and `import` create a project. A new project name cannot be empty and cannot have whitespace at its start or end.
+
+### Exit Codes (0.3.0 and later)
+
+The CLI is frequently called by scripts and coding agents, which read the exit code and stdout.
+
+| Result | Exit code | Output |
+|--------|-----------|--------|
+| Success | 0 | The result on stdout |
+| Entity, relation or project not found | 1 | The message on stdout, for example `Entity 'x' not found in project 'default'`. No `Error:` line |
+| `entity add` on a name that is in the project | 1 | `Entity 'x' already exists in project 'p'. ...` on stdout |
+| Other failure (daemon not reachable, token refused, invalid project name) | 1 | `Error: ...` on stderr |
+| Usage error (unknown option, unknown `--mode`, format not supported) | 2 | The message on stderr |
+| The reader of stdout closed the pipe (`parsnip export \| head -1`) | 0 | No error text |
+
+- When an entity is not found and other projects have an entity with that name, a second stdout line names them: `Found in project: X (use -p X)` or `Found in projects: A, B (use -p NAME)`.
+- `search`, `entity list` and `relation list` on a project that does not exist print their empty result, print `Project 'x' does not exist.` on stderr and give exit code 0. They do not create the project. The other commands give the "not found" result with exit code 1.
+- `entity delete <NAME> --force` and `relation delete` give the "not found" result when there is nothing to delete.
+
+In 0.2.0 the "not found" results gave exit code 0, and a read command with a new `-p` name created that project.
 
 ### Import/Export Commands
 
@@ -283,6 +315,15 @@ parsnip config set server_url http://127.0.0.1:8787  # persistent, lowest preced
 
 Clients send `PARSNIP_AUTH_TOKEN` (or `--auth-token`) as a bearer token. `parsnip --local <command>` bypasses the daemon for one command, which only works while the daemon is stopped.
 
+From 0.3.0 a client can read the token from a file, so that a process with no `PARSNIP_AUTH_TOKEN` in its environment can use the daemon. The token sources are, in this order: `--auth-token`, `PARSNIP_AUTH_TOKEN`, the file in `PARSNIP_AUTH_TOKEN_FILE`, the file in the config key `auth_token_file`:
+
+```bash
+export PARSNIP_AUTH_TOKEN_FILE=~/.parsnip/daemon-token          # per shell
+parsnip config set auth_token_file ~/.parsnip/daemon-token      # persistent
+```
+
+A token file that is empty or that cannot be read is an error when it is the selected source. When the daemon refuses the token of `PARSNIP_AUTH_TOKEN` (HTTP 401), and the host of the server URL is `127.0.0.1`, `::1` or `localhost`, and a token file gives a different token, the client tries one time more with the file token. There is no second try for a token from `--auth-token`, and none for a different host, so the local token does not go to a different host. The daemon (`serve --transport sse`) takes its token only from `--auth-token` or `PARSNIP_AUTH_TOKEN`, not from the file.
+
 **3. MCP clients** can run the stdio server as a proxy that never opens the database:
 
 ```json
@@ -338,8 +379,8 @@ Add to your `claude_desktop_config.json`:
 
 | Tool | Description |
 |------|-------------|
-| `search_knowledge` | Search entities (exact, fuzzy, or full-text) |
-| `create_entities` | Batch create entities with observations and tags |
+| `search_knowledge` | Search entities (exact, fuzzy, full-text or hybrid; the default is exact) |
+| `create_entities` | Batch create entities with observations and tags. Replaces an entity that has the same name |
 | `add_observations` | Add facts to existing entities |
 | `create_relations` | Create typed relations between entities |
 | `delete_entities` | Remove entities (cascades relations) |
@@ -359,9 +400,19 @@ Add to your `claude_desktop_config.json`:
 | **Exact** | Substring matching | Precise queries, known names |
 | **Fuzzy** | Nucleo-based, typo-tolerant | Misspellings, partial recall |
 | **Full-text** | Tantivy BM25 ranking | Natural language queries |
-| **Hybrid** | Currently runs the full-text engine | Same as full-text for now |
+| **Hybrid** | Full-text ranking; exact when the query parser reports an error, when the query is empty or when there is no hit | General use. The CLI default from 0.3.0 |
 
 `search --fuzzy` is shorthand for `--mode fuzzy`. `--threshold` is accepted but not yet applied by the fuzzy engine.
+
+From 0.3.0:
+
+- `--mode` accepts only these four values. A different value is a usage error. In 0.2.0 it gave exact results.
+- `--type` and `--tag` filter in all modes and ignore case. In 0.2.0 they had no effect in `hybrid` and `fulltext`.
+- `fulltext` and `hybrid` results are in rank order, best match first.
+- A query with `:`, `(`, `"` or `[` does not give an error. `fulltext` and `hybrid` use the tolerant query parser, and the exact engine does the search when the parser reports an error.
+- The query can start with a hyphen, for example `parsnip search "-MP3"`.
+- JSON and CSV output of `search` have the project of each result (`project`).
+- The MCP tool `search_knowledge` keeps `exact` as its default mode.
 
 ## Storage Backends
 
@@ -399,6 +450,7 @@ In-memory storage for testing. No persistence.
 |----------|-------------|---------|
 | `PARSNIP_SERVER` | Daemon URL for [remote mode](#remote-mode) (same as `--server`) | unset (local database) |
 | `PARSNIP_AUTH_TOKEN` | Bearer token for the daemon (same as `--auth-token`) | unset |
+| `PARSNIP_AUTH_TOKEN_FILE` | Path of a file with the token for the daemon. Clients read it when there is no `--auth-token` and no `PARSNIP_AUTH_TOKEN` (0.3.0 and later) | unset |
 | `RUST_LOG` | Log filter, overrides `-v`/`-q` (e.g. `debug`, `parsnip=trace`) | `warn` |
 | `XDG_CONFIG_HOME` | If set, the config file is `$XDG_CONFIG_HOME/parsnip/config.toml` | unset |
 
@@ -406,7 +458,7 @@ Logs go to stderr.
 
 ### Config File
 
-`~/.parsnip/config.toml` (see `parsnip config path`). Manage it with `parsnip config list|get|set|init`. Keys: `default_project`, `data_dir`, `log_level`, `output_format`, `server_url`. Only `server_url` is currently applied to commands; the others are stored but not yet read.
+`~/.parsnip/config.toml` (see `parsnip config path`). Manage it with `parsnip config list|get|set|init`. Keys: `default_project`, `data_dir`, `log_level`, `output_format`, `server_url`, `auth_token_file` (0.3.0 and later). Only `server_url` and `auth_token_file` are currently applied to commands; the others are stored but not yet read.
 
 ### Data Directory Locations
 

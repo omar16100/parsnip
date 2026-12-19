@@ -13,7 +13,9 @@
 //! The server role (`serve --transport sse`) does not use this module. It takes its token
 //! only from the flag or from the variable.
 
-use std::path::{Path, PathBuf};
+#[cfg(feature = "remote")]
+use std::path::Path;
+use std::path::PathBuf;
 
 /// The inputs for the client token.
 // No `Debug`: a value of this type holds the token.
