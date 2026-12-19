@@ -1736,9 +1736,11 @@ fn g5_long_query_is_cut_with_one_note() {
     let filler: Vec<String> = (0..80).map(|i| format!("q{i}")).collect();
     let many_words = format!("alpha {} omega", filler.join(" "));
     let many_chars = format!("alpha {} omega", "q".repeat(2500));
-    let megabyte = format!("alpha {} omega", "filler ".repeat(100_000));
+    // About 100 kB: far above the limit, and below the 128 KiB that Linux permits for one
+    // argument of a command. The daemon test below sends 1 MB in a request body.
+    let large = format!("alpha {} omega", "filler ".repeat(15_000));
 
-    for text in [&many_words, &many_chars, &megabyte] {
+    for text in [&many_words, &many_chars, &large] {
         for mode in ["hybrid", "fulltext", "fuzzy", "exact"] {
             let result = finish(local(dir.path()).args(["search", text.as_str(), "--mode", mode]));
             assert_exit(&result, 0);

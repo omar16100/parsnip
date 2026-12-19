@@ -433,13 +433,30 @@ fn answer(
 /// full JSON-RPC answer.
 pub fn rpc(url: &str, method: &str, params: serde_json::Value) -> serde_json::Value {
     let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
-    let out = Command::new("curl")
+    // The body goes through stdin. Linux refuses one argument that is longer than 128 KiB,
+    // and a test sends a body of about 1 MB.
+    use std::io::Write as _;
+    let mut child = Command::new("curl")
         .args(["-s", "-m", "10", "--noproxy", "*", "-X", "POST"])
-        .args(["-H", "Content-Type: application/json", "--data-binary"])
-        .arg(body.to_string())
+        .args([
+            "-H",
+            "Content-Type: application/json",
+            "--data-binary",
+            "@-",
+        ])
         .arg(format!("{url}/message"))
-        .output()
-        .expect("run curl");
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start curl");
+    child
+        .stdin
+        .take()
+        .expect("stdin of curl")
+        .write_all(body.to_string().as_bytes())
+        .expect("send the body to curl");
+    let out = child.wait_with_output().expect("run curl");
     serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
         panic!(
             "no JSON-RPC answer for {method} ({e}): {}",
