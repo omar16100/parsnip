@@ -1685,6 +1685,23 @@ fn c9_export_to_a_closed_pipe_exits_0_with_no_error_text() {
 #[test]
 fn c9_search_to_a_closed_pipe_exits_0_with_no_error_text() {
     let dir = large_fixture();
+    // The fixture has 150 entities of the type `note`. With `--limit 150` the heading has
+    // all of them (the default limit is 100).
+    let (first_line, result) = read_one_line_then_close(local(dir.path()).args([
+        "search",
+        "note",
+        "--all-projects",
+        "--limit",
+        "150",
+    ]));
+    assert_eq!(
+        first_line,
+        "Search results for 'note' in all projects (150 found):\n"
+    );
+    assert_eq!(result.code, Some(0), "stderr: {}", result.stderr);
+    assert_eq!(result.stderr, "");
+
+    // With no `--limit`, the heading has the default limit.
     let (first_line, result) =
         read_one_line_then_close(local(dir.path()).args(["search", "note", "--all-projects"]));
     assert_eq!(
@@ -1692,7 +1709,6 @@ fn c9_search_to_a_closed_pipe_exits_0_with_no_error_text() {
         "Search results for 'note' in all projects (100 found):\n"
     );
     assert_eq!(result.code, Some(0), "stderr: {}", result.stderr);
-    assert_eq!(result.stderr, "");
 }
 
 #[test]

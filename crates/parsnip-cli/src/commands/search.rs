@@ -117,6 +117,11 @@ pub async fn run(args: &SearchArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
             .with_fuzzy_threshold(args.threshold);
     }
 
+    // The engines stop at the page size of the query, and its default is 100. Without
+    // this line `--limit 150` gave 100 results at most.
+    let limit = effective_limit(args.limit);
+    query = query.with_pagination(0, limit);
+
     // Set project scope. One lookup gives the project id for the query and for the local
     // path below. The lookup does not create the project.
     let project_id = if args.all_projects {
@@ -153,6 +158,20 @@ pub async fn run(args: &SearchArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
     let results = parsnip_search::run_search(&query, &entities).await?;
 
     render_results(&results, args, cli, ctx, scope).await
+}
+
+/// The page size for `--limit`. The library has a maximum page size; a larger limit is
+/// cut to it, with a note on stderr.
+fn effective_limit(requested: usize) -> usize {
+    use parsnip_core::query::MAX_PAGE_SIZE;
+    if requested > MAX_PAGE_SIZE {
+        tracing::info!("--limit {requested} is above the maximum {MAX_PAGE_SIZE}");
+        crate::out::errln!(
+            "The maximum of --limit is {MAX_PAGE_SIZE}. This search uses --limit {MAX_PAGE_SIZE}."
+        );
+        return MAX_PAGE_SIZE;
+    }
+    requested.max(1)
 }
 
 /// The mode of a search with no `--mode`: `hybrid`.

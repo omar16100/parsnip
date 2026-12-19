@@ -84,6 +84,7 @@ impl FuzzySearchEngine {
                 return entities
                     .iter()
                     .filter(|e| Self::matches_filters(e, query))
+                    .take(query.pagination.limit())
                     .cloned()
                     .collect();
             }
@@ -103,7 +104,12 @@ impl FuzzySearchEngine {
         // Sort by score descending
         scored.sort_by_key(|s| std::cmp::Reverse(s.1));
 
-        scored.into_iter().map(|(e, _)| e).collect()
+        // The page size is the largest number of results, as in the other engines.
+        scored
+            .into_iter()
+            .take(query.pagination.limit())
+            .map(|(e, _)| e)
+            .collect()
     }
 }
 

@@ -762,3 +762,116 @@ fn f7_config_get_of_a_key_that_is_not_set_prints_not_set() {
     let result = config(&["get", "default_project"]);
     assert_eq!(result.stdout, "default\n");
 }
+
+// ── F8: --limit ────────────────────────────────────────────────────────────────
+
+/// The number in the heading of the search table: `(N found)`.
+fn found_count(table: &str) -> usize {
+    let heading = table.lines().next().unwrap_or_default();
+    let start = heading
+        .rfind('(')
+        .unwrap_or_else(|| panic!("no count in: {heading}"));
+    heading[start + 1..]
+        .split_whitespace()
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no count in: {heading}"))
+}
+
+/// `search bulk --limit 150` with 130 matches printed `(100 found)`: the engines used the
+/// default page size of 100 and did not know the limit of the command.
+#[test]
+fn f8_limit_above_100_gives_more_than_100_results() {
+    let dir = TempDir::new().unwrap();
+    let entities: Vec<serde_json::Value> = (0..130)
+        .map(|i| {
+            serde_json::json!({
+                "name": format!("bulk_{i:03}"),
+                "entityType": "note",
+                "observations": ["bulk data"],
+            })
+        })
+        .collect();
+    let file = dir.path().join("bulk.json");
+    std::fs::write(
+        &file,
+        serde_json::json!({
+            "version": "1.0",
+            "projects": [{"name": "default", "entities": entities, "relations": []}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    stdout_of(local(dir.path()).arg("import").arg(&file));
+
+    let count = |cmd: &mut Command, args: &[&str]| -> usize {
+        let table = stdout_of(cmd.arg("search").args(args));
+        let count = found_count(&table);
+        assert_eq!(table.lines().count(), count + 1, "one line for each result");
+        count
+    };
+
+    for mode in ["hybrid", "exact", "fulltext", "fuzzy"] {
+        let with = |limit: &str| {
+            count(
+                &mut local(dir.path()),
+                &["bulk", "--mode", mode, "--limit", limit],
+            )
+        };
+        assert_eq!(with("150"), 130, "mode {mode}");
+        assert_eq!(with("120"), 120, "mode {mode}");
+        assert_eq!(with("7"), 7, "mode {mode}");
+        assert_eq!(
+            count(&mut local(dir.path()), &["bulk", "--mode", mode]),
+            100,
+            "mode {mode}: the default limit is 100"
+        );
+    }
+    assert_eq!(
+        count(
+            &mut local(dir.path()),
+            &["--type", "note", "--limit", "150"]
+        ),
+        130
+    );
+    assert_eq!(
+        count(
+            &mut local(dir.path()),
+            &["bulk", "--all-projects", "--limit", "150"]
+        ),
+        130
+    );
+
+    // A limit above the maximum page size is cut to it, with a note on stderr.
+    let result = finish(local(dir.path()).args(["search", "bulk", "--limit", "5000"]));
+    assert_exit(&result, 0);
+    assert_eq!(found_count(&result.stdout), 130);
+    assert!(
+        result.stderr.contains("1000"),
+        "the note must name the maximum: {}",
+        result.stderr
+    );
+    let result = finish(local(dir.path()).args(["search", "bulk", "--limit", "1000"]));
+    assert_eq!(result.stderr, "", "no note for a limit that is permitted");
+
+    // The daemon gives the same numbers.
+    let daemon = start_daemon(dir.path(), None);
+    for mode in ["hybrid", "exact", "fulltext", "fuzzy"] {
+        assert_eq!(
+            count(
+                &mut remote(&daemon.url),
+                &["bulk", "--mode", mode, "--limit", "150"]
+            ),
+            130,
+            "remote, mode {mode}"
+        );
+        assert_eq!(
+            count(
+                &mut remote(&daemon.url),
+                &["bulk", "--mode", mode, "--limit", "7"]
+            ),
+            7,
+            "remote, mode {mode}"
+        );
+    }
+}

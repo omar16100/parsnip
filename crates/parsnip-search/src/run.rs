@@ -499,6 +499,37 @@ mod tests {
         );
     }
 
+    /// The page size is the largest number of results. `fuzzy` gave all matches.
+    #[tokio::test]
+    async fn each_mode_respects_the_page_size() {
+        let p = ProjectId::new();
+        let entities: Vec<Entity> = (0..130)
+            .map(|i| entity(&p, &format!("bulk_{i:03}"), "note", &["bulk data"]))
+            .collect();
+
+        for mode in ALL_MODES {
+            for (page_size, expected) in [(7, 7), (100, 100), (120, 120), (150, 130)] {
+                let query = SearchQuery::new("bulk")
+                    .with_mode(mode)
+                    .with_pagination(0, page_size);
+                let results = run_search(&query, &entities).await.unwrap();
+                assert_eq!(
+                    results.len(),
+                    expected,
+                    "mode {mode:?}, page size {page_size}"
+                );
+            }
+
+            // A search with no text has the same limit.
+            let by_type = SearchQuery::empty()
+                .with_mode(mode)
+                .with_entity_type("note")
+                .with_pagination(0, 7);
+            let results = run_search(&by_type, &entities).await.unwrap();
+            assert_eq!(results.len(), 7, "mode {mode:?}, no text");
+        }
+    }
+
     /// The number of in-memory indexes that this test thread made.
     fn indexes_made() -> usize {
         crate::fulltext::IN_MEMORY_INDEXES.with(|count| count.get())
