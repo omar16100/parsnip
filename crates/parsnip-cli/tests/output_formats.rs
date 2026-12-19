@@ -5,17 +5,11 @@
 //! and `--format csv` actually work, which they never did before: `output.rs` was dead code
 //! with "not yet implemented" stubs, so the flag was parsed and ignored everywhere.
 
-use std::process::Command;
-
 use tempfile::TempDir;
 
-fn parsnip(dir: &std::path::Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_parsnip"));
-    cmd.arg("--data-dir").arg(dir).arg("--local");
-    cmd.env_remove("PARSNIP_SERVER")
-        .env_remove("PARSNIP_AUTH_TOKEN");
-    cmd
-}
+mod common;
+
+use common::local as parsnip;
 
 fn run(dir: &std::path::Path, args: &[&str]) -> String {
     let out = parsnip(dir).args(args).output().expect("run parsnip");

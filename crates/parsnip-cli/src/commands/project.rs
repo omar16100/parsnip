@@ -2,6 +2,7 @@
 
 use clap::{Args, Subcommand};
 
+use crate::commands::not_found::not_found;
 use crate::view::{emit, CountRow, MutationView, ProjectListView, ProjectRow, ProjectStatsView};
 use crate::{AppContext, Cli};
 
@@ -96,11 +97,10 @@ pub async fn run(args: &ProjectArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Res
         ProjectCommands::Use { name } => {
             // Check if project exists
             if ctx.storage.get_project(name).await?.is_none() {
-                println!(
+                return Err(not_found(&format!(
                     "Project '{}' not found. Create it with 'parsnip project create {}'",
                     name, name
-                );
-                return Ok(());
+                )));
             }
 
             // Save to config file
@@ -120,8 +120,7 @@ pub async fn run(args: &ProjectArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Res
             let project = match ctx.storage.get_project(name).await? {
                 Some(p) => p,
                 None => {
-                    println!("Project '{}' not found", name);
-                    return Ok(());
+                    return Err(not_found(&format!("Project '{}' not found", name)));
                 }
             };
 
@@ -159,8 +158,7 @@ pub async fn run(args: &ProjectArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Res
             let project = match ctx.storage.get_project(project_name).await? {
                 Some(p) => p,
                 None => {
-                    println!("Project '{}' not found", project_name);
-                    return Ok(());
+                    return Err(not_found(&format!("Project '{}' not found", project_name)));
                 }
             };
 

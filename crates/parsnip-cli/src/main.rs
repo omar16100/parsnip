@@ -8,6 +8,7 @@ use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 mod commands;
 mod config;
+mod exit;
 mod view;
 
 use commands::{completions, config as config_cmd, entity, io, project, relation, search};
@@ -372,17 +373,27 @@ async fn resolve_bind(
 // CLI commands use a current_thread runtime for faster cold start; `serve` needs a
 // multi-threaded one because it is a daemon handling concurrent clients whose storage
 // calls block on redb I/O.
-fn main() -> anyhow::Result<()> {
+fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
 
-    let runtime = match &cli.command {
+    let result = start_runtime(&cli).and_then(|runtime| runtime.block_on(run(cli)));
+
+    // A handler that printed its own message returns `SilentExit`. All other errors get
+    // one `Error:` line on stderr, as before.
+    let (code, text) = exit::outcome(&result);
+    if let Some(text) = text {
+        eprintln!("{text}");
+    }
+    std::process::ExitCode::from(u8::try_from(code).unwrap_or(1))
+}
+
+fn start_runtime(cli: &Cli) -> anyhow::Result<tokio::runtime::Runtime> {
+    Ok(match &cli.command {
         Commands::Serve(_) => tokio::runtime::Runtime::new()?,
         _ => tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?,
-    };
-
-    runtime.block_on(run(cli))
+    })
 }
 
 async fn run(cli: Cli) -> anyhow::Result<()> {

@@ -1,0 +1,132 @@
+//! The "not found" result of the commands.
+//!
+//! The message stays on stdout, because agents frequently hide stderr and because tools
+//! match its text. The process exit code is 1, so that a shell chain (`a && b`) stops.
+
+use parsnip_core::Entity;
+
+use crate::exit::{SilentExit, EXIT_NOT_FOUND};
+use crate::AppContext;
+
+/// Report that an entity is not in the project. Return the error that ends the command.
+///
+/// `label` is the start of the message: `Entity`, `Source entity` or `Target entity`.
+/// When other projects have an entity with this name, a second line names them.
+pub async fn entity_not_found(
+    ctx: &AppContext,
+    project: &str,
+    label: &str,
+    name: &str,
+) -> anyhow::Error {
+    println!("{label} '{name}' not found in project '{project}'");
+
+    match projects_with_entity(ctx, name, project).await {
+        Ok(projects) => {
+            if let Some(hint) = project_hint(&projects) {
+                println!("{hint}");
+            }
+        }
+        // The hint is an aid only. Its failure must not hide the "not found" result.
+        Err(error) => tracing::warn!("Could not look for '{name}' in other projects: {error}"),
+    }
+
+    tracing::info!("{label} '{name}' not found in project '{project}'");
+    SilentExit(EXIT_NOT_FOUND).into()
+}
+
+/// Report a "not found" result that has one message line and no project hint.
+pub fn not_found(message: &str) -> anyhow::Error {
+    println!("{message}");
+    tracing::info!("{message}");
+    SilentExit(EXIT_NOT_FOUND).into()
+}
+
+/// The hint line for the projects that have the entity. `None` when there is no project.
+fn project_hint(projects: &[String]) -> Option<String> {
+    match projects {
+        [] => None,
+        [one] => Some(format!("Found in project: {one} (use -p {one})")),
+        many => Some(format!(
+            "Found in projects: {} (use -p NAME)",
+            many.join(", ")
+        )),
+    }
+}
+
+/// Give the sorted names of the other projects that have an entity with this exact name.
+///
+/// The cost is two storage calls: one search for the name in all projects, then one list
+/// of the projects. There is no call for each project.
+async fn projects_with_entity(
+    ctx: &AppContext,
+    name: &str,
+    current_project: &str,
+) -> anyhow::Result<Vec<String>> {
+    let matches = entities_with_name(ctx, name).await?;
+    if matches.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let projects = ctx.storage.get_all_projects().await?;
+    let mut names: Vec<String> = projects
+        .iter()
+        .filter(|p| p.name != current_project && matches.iter().any(|e| e.project_id == p.id))
+        .map(|p| p.name.clone())
+        .collect();
+    names.sort();
+    names.dedup();
+    tracing::debug!(
+        entity = name,
+        ?names,
+        "other projects with this entity name"
+    );
+    Ok(names)
+}
+
+/// Find the entities in all projects that have this exact name.
+async fn entities_with_name(ctx: &AppContext, name: &str) -> anyhow::Result<Vec<Entity>> {
+    // In remote mode the daemon does the search. The client does not get all entities.
+    #[cfg(feature = "remote")]
+    if let Some(remote) = &ctx.remote {
+        use parsnip_core::query::MAX_PAGE_SIZE;
+        use parsnip_core::{SearchMode, SearchQuery};
+
+        // The exact engine matches a part of the text, so the client keeps only the
+        // entities that have the full name.
+        let query = SearchQuery::new(name)
+            .with_mode(SearchMode::Exact)
+            .in_all_projects()
+            .with_pagination(0, MAX_PAGE_SIZE);
+        let hits = remote.search(&query, None).await?;
+        return Ok(hits.into_iter().filter(|e| e.name == name).collect());
+    }
+
+    let all = ctx.storage.get_all_entities_all_projects().await?;
+    Ok(all.into_iter().filter(|e| e.name == name).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_project_gives_no_hint() {
+        assert_eq!(project_hint(&[]), None);
+    }
+
+    #[test]
+    fn one_project_gives_the_flag_to_use() {
+        assert_eq!(
+            project_hint(&["work".to_string()]).as_deref(),
+            Some("Found in project: work (use -p work)")
+        );
+    }
+
+    #[test]
+    fn two_projects_give_a_list() {
+        assert_eq!(
+            project_hint(&["home".to_string(), "work".to_string()]).as_deref(),
+            Some("Found in projects: home, work (use -p NAME)")
+        );
+    }
+}

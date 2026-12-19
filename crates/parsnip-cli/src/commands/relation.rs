@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use clap::{Args, Subcommand};
 
+use crate::commands::not_found::entity_not_found;
 use crate::view::{
     emit, FindPathView, MutationView, PathView, RelationListView, RelationRow, TraversalView,
 };
@@ -111,18 +112,10 @@ pub async fn run(args: &RelationArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Re
 
             // Check if both entities exist
             if ctx.storage.get_entity(from, &project_id).await?.is_none() {
-                println!(
-                    "Source entity '{}' not found in project '{}'",
-                    from, cli.project
-                );
-                return Ok(());
+                return Err(entity_not_found(ctx, &cli.project, "Source entity", from).await);
             }
             if ctx.storage.get_entity(to, &project_id).await?.is_none() {
-                println!(
-                    "Target entity '{}' not found in project '{}'",
-                    to, cli.project
-                );
-                return Ok(());
+                return Err(entity_not_found(ctx, &cli.project, "Target entity", to).await);
             }
 
             let mut relation = Relation::from_names(project_id, from, to, r#type);
@@ -209,8 +202,7 @@ pub async fn run(args: &RelationArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Re
 
             // Check if starting entity exists
             if ctx.storage.get_entity(start, &project_id).await?.is_none() {
-                println!("Entity '{}' not found in project '{}'", start, cli.project);
-                return Ok(());
+                return Err(entity_not_found(ctx, &cli.project, "Entity", start).await);
             }
 
             // Parse direction
@@ -292,12 +284,10 @@ pub async fn run(args: &RelationArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Re
 
             // Check if both entities exist
             if ctx.storage.get_entity(from, &project_id).await?.is_none() {
-                println!("Entity '{}' not found in project '{}'", from, cli.project);
-                return Ok(());
+                return Err(entity_not_found(ctx, &cli.project, "Entity", from).await);
             }
             if ctx.storage.get_entity(to, &project_id).await?.is_none() {
-                println!("Entity '{}' not found in project '{}'", to, cli.project);
-                return Ok(());
+                return Err(entity_not_found(ctx, &cli.project, "Entity", to).await);
             }
 
             // Build query

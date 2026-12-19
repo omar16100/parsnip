@@ -2,6 +2,7 @@
 
 use clap::{Args, Subcommand};
 
+use crate::commands::not_found::entity_not_found;
 use crate::view::{
     emit, EntityDetailView, EntityListView, EntityRow, MutationView, ObservationRow,
 };
@@ -186,7 +187,7 @@ pub async fn run(args: &EntityArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
                     emit(&view, cli.format)?;
                 }
                 None => {
-                    println!("Entity '{}' not found in project '{}'", name, cli.project);
+                    return Err(entity_not_found(ctx, &cli.project, "Entity", name).await);
                 }
             }
         }
@@ -196,8 +197,7 @@ pub async fn run(args: &EntityArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
             if !force {
                 // Check if entity exists first
                 if ctx.storage.get_entity(name, &project_id).await?.is_none() {
-                    println!("Entity '{}' not found in project '{}'", name, cli.project);
-                    return Ok(());
+                    return Err(entity_not_found(ctx, &cli.project, "Entity", name).await);
                 }
 
                 println!("Use --force to confirm deletion of entity '{}'", name);
@@ -225,7 +225,7 @@ pub async fn run(args: &EntityArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
                     )?;
                 }
                 None => {
-                    println!("Entity '{}' not found in project '{}'", name, cli.project);
+                    return Err(entity_not_found(ctx, &cli.project, "Entity", name).await);
                 }
             }
         }
@@ -286,7 +286,7 @@ pub async fn run(args: &EntityArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Resu
                     )?;
                 }
                 None => {
-                    println!("Entity '{}' not found in project '{}'", name, cli.project);
+                    return Err(entity_not_found(ctx, &cli.project, "Entity", name).await);
                 }
             }
         }
