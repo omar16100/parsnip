@@ -52,7 +52,7 @@ fn search_fixture() -> TempDir {
         vec![
             "entity",
             "add",
-            "propcashflow_note",
+            "cashflow_note",
             "--type",
             "note",
             "-o",
@@ -110,18 +110,18 @@ fn c4_each_mode_name_selects_its_engine() {
     let dir = search_fixture();
     let alice = vec!["alice".to_string()];
     let alice_and_bob = vec!["alice".to_string(), "bob".to_string()];
-    let part_of_a_word = vec!["propcashflow_note".to_string()];
+    let part_of_a_word = vec!["cashflow_note".to_string()];
     let none: Vec<String> = Vec::new();
 
     // (query, exact, fuzzy, fulltext, hybrid)
-    // - "propcash" is a part of a word: the index does not have it.
+    // - "cashfl" is a part of a word: the index does not have it.
     // - "rust engineer" is two words that are not adjacent: no text has that string. The
     //   index finds each entity that has one of the words. The fuzzy matcher needs the
     //   two words.
     // - "engneer" has a typing error: only the fuzzy matcher accepts it.
     for (query, exact, fuzzy, fulltext, hybrid) in [
         (
-            "propcash",
+            "cashfl",
             &part_of_a_word,
             &part_of_a_word,
             &none,
@@ -181,12 +181,9 @@ fn c4_default_mode_is_hybrid() {
 #[test]
 fn c4_default_mode_finds_a_part_of_a_word() {
     let dir = search_fixture();
-    assert_eq!(
-        search_names(dir.path(), &["propcash"]),
-        ["propcashflow_note"]
-    );
+    assert_eq!(search_names(dir.path(), &["cashfl"]), ["cashflow_note"]);
     // The full-text mode has no fallback for a valid query.
-    assert!(search_names(dir.path(), &["propcash", "--mode", "fulltext"]).is_empty());
+    assert!(search_names(dir.path(), &["cashfl", "--mode", "fulltext"]).is_empty());
 }
 
 #[test]
@@ -296,7 +293,7 @@ fn c4_remote_search_gives_the_same_output_as_local_search() {
     let cases: [&[&str]; 6] = [
         &["language"],
         &["rust engineer"],
-        &["propcash"],
+        &["cashfl"],
         &["language", "--type", "person", "--tag", "dev"],
         &["--tag", "dev"],
         &["foo:bar"],

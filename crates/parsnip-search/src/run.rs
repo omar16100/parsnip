@@ -492,16 +492,16 @@ mod tests {
     async fn hybrid_falls_back_to_exact_for_a_part_of_a_word() {
         let p = ProjectId::new();
         let entities = vec![
-            entity(&p, "propcashflow_note", "note", &["rent table"]),
+            entity(&p, "cashflow_note", "note", &["rent table"]),
             entity(&p, "other", "note", &["no match"]),
         ];
 
-        let hybrid = SearchQuery::new("propcash").with_mode(SearchMode::Hybrid);
+        let hybrid = SearchQuery::new("cashfl").with_mode(SearchMode::Hybrid);
         let results = run_search(&hybrid, &entities).await.unwrap();
-        assert_eq!(names(&results), ["propcashflow_note"]);
+        assert_eq!(names(&results), ["cashflow_note"]);
 
         // Full-text has no fallback for a valid query with no hit.
-        let fulltext = SearchQuery::new("propcash").with_mode(SearchMode::FullText);
+        let fulltext = SearchQuery::new("cashfl").with_mode(SearchMode::FullText);
         let results = run_search(&fulltext, &entities).await.unwrap();
         assert!(results.is_empty(), "{:?}", names(&results));
     }
@@ -512,7 +512,7 @@ mod tests {
     async fn hybrid_has_the_ranked_hits_first_and_then_each_exact_match() {
         let p = ProjectId::new();
         let entities = vec![
-            entity(&p, "learnmalay_note", "note", &["a language app"]),
+            entity(&p, "learnwords_note", "note", &["a language app"]),
             entity(&p, "other", "note", &["no match"]),
             entity(&p, "relearning", "note", &["notes about memory"]),
             entity(&p, "study", "note", &["we learn rust"]),
@@ -528,7 +528,7 @@ mod tests {
             .collect();
         assert_eq!(
             exact_names,
-            ["learnmalay_note", "relearning", "study", "study_more"]
+            ["learnwords_note", "relearning", "study", "study_more"]
         );
 
         // The index knows only the full word. Its two hits are first, in rank order. The
@@ -537,7 +537,7 @@ mod tests {
         let results = run_search(&hybrid, &entities).await.unwrap();
         assert_eq!(
             names(&results),
-            ["study_more", "study", "learnmalay_note", "relearning"]
+            ["study_more", "study", "learnwords_note", "relearning"]
         );
         for name in &exact_names {
             assert!(
@@ -616,19 +616,19 @@ mod tests {
         }
     }
 
-    /// `search " propcash "` gave no result in `hybrid`: the index found the word of no
+    /// `search " cashfl "` gave no result in `hybrid`: the index found the word of no
     /// entity, and the exact part looked for the text with its spaces.
     #[tokio::test]
     async fn whitespace_at_the_ends_of_the_text_is_not_a_part_of_the_query() {
         let p = ProjectId::new();
         let entities = vec![
-            entity(&p, "propcashflow_note", "note", &["rent table"]),
+            entity(&p, "cashflow_note", "note", &["rent table"]),
             entity(&p, "other", "note", &["no match"]),
         ];
         for mode in [SearchMode::Exact, SearchMode::Fuzzy, SearchMode::Hybrid] {
-            let query = SearchQuery::new("  propcash \n").with_mode(mode);
+            let query = SearchQuery::new("  cashfl \n").with_mode(mode);
             let results = run_search(&query, &entities).await.unwrap();
-            assert_eq!(names(&results), ["propcashflow_note"], "mode {mode:?}");
+            assert_eq!(names(&results), ["cashflow_note"], "mode {mode:?}");
         }
     }
 
@@ -810,14 +810,14 @@ mod tests {
     async fn hybrid_fallback_keeps_the_filters() {
         let p = ProjectId::new();
         let entities = vec![
-            tagged(entity(&p, "propcashflow_note", "note", &[]), &["keep"]),
-            tagged(entity(&p, "propcash_other", "note", &[]), &["drop"]),
+            tagged(entity(&p, "cashflow_note", "note", &[]), &["keep"]),
+            tagged(entity(&p, "cashfl_other", "note", &[]), &["drop"]),
         ];
-        let query = SearchQuery::new("propcash")
+        let query = SearchQuery::new("cashfl")
             .with_mode(SearchMode::Hybrid)
             .with_tag("keep");
         let results = run_search(&query, &entities).await.unwrap();
-        assert_eq!(names(&results), ["propcashflow_note"]);
+        assert_eq!(names(&results), ["cashflow_note"]);
     }
 
     #[tokio::test]

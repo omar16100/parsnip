@@ -377,7 +377,7 @@ async fn search_rpc_and_search_tool_give_the_same_entities() {
         ("alice", "engineer who likes the rust language", "Dev"),
         ("bob", "engineer who likes the go language", "ops"),
         ("acme", "sells language courses", "dev"),
-        ("propcashflow_note", "rent table", "money"),
+        ("cashflow_note", "rent table", "money"),
     ] {
         let mut entity = Entity::new(project.id.clone(), name, "note");
         entity.add_observation(observation);
@@ -389,7 +389,7 @@ async fn search_rpc_and_search_tool_give_the_same_entities() {
     let cases: [(&str, Option<&str>, Option<&str>); 8] = [
         ("hybrid", Some("language"), None),
         ("hybrid", Some("language"), Some("DEV")),
-        ("hybrid", Some("propcash"), None),
+        ("hybrid", Some("cashfl"), None),
         ("hybrid", Some("foo:bar"), None),
         ("hybrid", None, Some("dev")),
         ("fulltext", Some("rust engineer"), None),
@@ -467,12 +467,12 @@ async fn search_rpc_and_search_tool_give_the_same_entities() {
     }
 
     // The filters and the fallback give results, so the comparison is not of empty lists.
-    let query = parsnip_core::SearchQuery::new("propcash")
+    let query = parsnip_core::SearchQuery::new("cashfl")
         .with_mode(parsnip_core::SearchMode::Hybrid)
         .in_project(project.id.clone());
     let found = remote.search(&query, None).await.unwrap();
     assert_eq!(found.len(), 1);
-    assert_eq!(found[0].name, "propcashflow_note");
+    assert_eq!(found[0].name, "cashflow_note");
 }
 
 /// MCP clients that send no mode get the exact engine, as before.

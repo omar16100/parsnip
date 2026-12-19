@@ -903,7 +903,7 @@ mod tests {
     fn other_urls_are_not_loopback() {
         for url in [
             "http://100.64.0.1:8787",
-            "http://192.168.0.19:8787",
+            "http://192.168.1.10:8787",
             "http://example.com",
             "http://localhost.example.com:8787",
             "http://127.0.0.1.example.com:8787",

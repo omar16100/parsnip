@@ -120,7 +120,7 @@ Behaviour changes. Read these before you upgrade a script or the instructions of
   `searchMode` gets the same results as before (C4).
 - `hybrid` gives the hits of the full-text index first, in rank order, then each exact
   match that is not in that list. Thus `hybrid` has all that `exact` finds, for example a
-  part of a word (`propcash` for `propcashflow_note`). `fulltext` gives the ranked hits
+  part of a word (`cashfl` for `cashflow_note`). `fulltext` gives the ranked hits
   only. Results with an equal score keep the order of the storage. In 0.2.0 `hybrid` ran
   the full-text search, and its results had the order of the storage (C4, F3).
 - In `hybrid` and `fulltext` the query text is plain words. The tokenizer of the index
@@ -133,8 +133,8 @@ Behaviour changes. Read these before you upgrade a script or the instructions of
   full-text index the limit is 64 different words for each field. The fuzzy mode read all
   of a long query before: 8.5 s for 300 words on 6,300 entities (F2, G5).
 - A query of only whitespace is no query: with no `--tag` and no `--type` the CLI gives
-  the "no query" message and exit code 1. `search " propcash "` finds
-  `propcashflow_note` (G5).
+  the "no query" message and exit code 1. `search " cashfl "` finds
+  `cashflow_note` (G5).
 - The daemon makes 4 indexes at the same time at most. One more `hybrid` or `fulltext`
   search waits for its turn (G1).
 - The CLI, the daemon RPC `search/query` and the MCP tool `search_knowledge` call one

@@ -289,7 +289,7 @@ fn f2_deep_parentheses_do_not_stop_the_daemon() {
 #[test]
 fn f3_hybrid_has_each_exact_result() {
     let dir = TempDir::new().unwrap();
-    add_note(dir.path(), "learnmalay_note", "a language app");
+    add_note(dir.path(), "learnwords_note", "a language app");
     add_note(dir.path(), "relearning", "notes about memory");
     add_note(dir.path(), "study", "we learn rust");
     add_note(dir.path(), "study_more", "learn learn learn");
@@ -301,11 +301,11 @@ fn f3_hybrid_has_each_exact_result() {
     let exact = search_order(&mut local(dir.path()), &["learn", "--mode", "exact"]);
     assert_eq!(
         exact,
-        ["learnmalay_note", "relearning", "study", "study_more"]
+        ["learnwords_note", "relearning", "study", "study_more"]
     );
 
     // The default mode: the ranked hits of the index, then the other exact matches.
-    let expected = ["study_more", "study", "learnmalay_note", "relearning"];
+    let expected = ["study_more", "study", "learnwords_note", "relearning"];
     assert_eq!(search_order(&mut local(dir.path()), &["learn"]), expected);
     assert_eq!(
         search_order(&mut local(dir.path()), &["learn", "--mode", "hybrid"]),
@@ -1674,23 +1674,23 @@ const QUERY_CUT_NOTE: &str = "The query is longer than the limit";
 #[test]
 fn g5_whitespace_at_the_ends_of_the_query_is_removed() {
     let dir = TempDir::new().unwrap();
-    add_note(dir.path(), "propcashflow_note", "rent table");
+    add_note(dir.path(), "cashflow_note", "rent table");
     add_note(dir.path(), "other", "no match");
 
     for mode in [None, Some("hybrid"), Some("exact"), Some("fuzzy")] {
-        let mut args = vec![" propcash "];
+        let mut args = vec![" cashfl "];
         if let Some(mode) = mode {
             args.extend(["--mode", mode]);
         }
         assert_eq!(
             search_order(&mut local(dir.path()), &args),
-            ["propcashflow_note"],
+            ["cashflow_note"],
             "mode {mode:?}"
         );
     }
-    let table = stdout_of(local(dir.path()).args(["search", " propcash "]));
+    let table = stdout_of(local(dir.path()).args(["search", " cashfl "]));
     assert!(
-        table.starts_with("Search results for 'propcash' in default (1 found):"),
+        table.starts_with("Search results for 'cashfl' in default (1 found):"),
         "{table}"
     );
 }

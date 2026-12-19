@@ -79,7 +79,7 @@ mod tests {
 
     #[test]
     fn usual_text_does_not_change() {
-        for text in ["propcash", "git commit -m", "a  b\tc", "día"] {
+        for text in ["cashfl", "git commit -m", "a  b\tc", "día"] {
             let limited = limit_query_text(text);
             assert_eq!(limited.text.as_deref(), Some(text));
             assert!(!limited.was_cut());
@@ -88,8 +88,8 @@ mod tests {
 
     #[test]
     fn whitespace_at_the_two_ends_is_removed() {
-        let limited = limit_query_text("  propcash \n");
-        assert_eq!(limited.text.as_deref(), Some("propcash"));
+        let limited = limit_query_text("  cashfl \n");
+        assert_eq!(limited.text.as_deref(), Some("cashfl"));
         assert!(!limited.was_cut(), "a trim is not a cut");
     }
 

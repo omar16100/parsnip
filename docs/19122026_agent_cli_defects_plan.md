@@ -174,7 +174,7 @@ Decisions in the second corrections:
   - `project delete pp | true` gives exit code 1.
   - `-f json project create pp` for a project that exists prints JSON and gives exit
     code 1; `-f json entity update a --remove-tag absent` prints JSON.
-  - `search " propcash "` finds `propcashflow_note`; `search "   "` gives exit code 1.
+  - `search " cashfl "` finds `cashflow_note`; `search "   "` gives exit code 1.
   - `--mode fuzzy` with 300 words took 0.07 s, and with a query of 840 kB 0.08 s.
   - 40 parallel `hybrid` searches all gave exit code 0 and the same output.
   - 20 `entity observe` in parallel with 20 MCP `add_observations` kept 40 observations.
