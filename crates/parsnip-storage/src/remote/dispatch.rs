@@ -7,7 +7,9 @@
 
 use std::sync::Arc;
 
-use parsnip_core::limits::{validate_batch_entities, validate_batch_relations};
+use parsnip_core::limits::{
+    validate_batch_entities, validate_batch_relations, validate_project_name,
+};
 use parsnip_core::{Graph, Project};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -55,8 +57,20 @@ impl<S: StorageBackend + ?Sized> StorageDispatcher<S> {
     /// same lock as storage RPC clients; a second, unlocked path would reopen the race.
     /// When the backend is itself remote (an MCP proxy), its override delegates to the
     /// daemon's atomic call, so the lock here only has to cover this process.
+    ///
+    /// The name check is only for a project that this call makes. An old project with a
+    /// name that is not valid now is found and returned, so that it stays usable.
     pub async fn get_or_create_project(&self, name: &str) -> Result<Project, WireError> {
         let _guard = self.project_create_lock.lock().await;
+        if let Err(invalid) = validate_project_name(name) {
+            return match self.backend.get_project(name).await.map_err(wire)? {
+                Some(existing) => Ok(existing),
+                None => {
+                    tracing::debug!(project = name, %invalid, "refused to create a project");
+                    Err(WireError::new("InvalidParams", invalid.to_string()))
+                }
+            };
+        }
         self.backend.get_or_create_project(name).await.map_err(wire)
     }
 
@@ -380,5 +394,59 @@ mod tests {
             .await
             .expect_err("missing project_id must error");
         assert_eq!(err.kind, "InvalidParams");
+    }
+
+    #[tokio::test]
+    async fn get_or_create_project_refuses_to_create_an_invalid_name() {
+        let d = dispatcher();
+        let long_name = "x".repeat(parsnip_core::MAX_PROJECT_NAME_LEN + 1);
+        for name in ["", " x", "x ", "\tx", long_name.as_str()] {
+            let err = d
+                .dispatch(
+                    method::GET_OR_CREATE_PROJECT,
+                    serde_json::json!({ "name": name }),
+                )
+                .await
+                .expect_err("an invalid project name must not be created");
+            assert_eq!(err.kind, "InvalidParams", "{name:?}");
+            assert!(
+                err.detail.starts_with("Project name"),
+                "{name:?}: {}",
+                err.detail
+            );
+        }
+
+        let projects = d
+            .dispatch(method::GET_ALL_PROJECTS, Value::Null)
+            .await
+            .unwrap();
+        assert_eq!(projects, serde_json::json!([]), "nothing was created");
+    }
+
+    #[tokio::test]
+    async fn get_or_create_project_still_finds_an_old_invalid_name() {
+        let backend = Arc::new(MemoryStorage::new());
+        let old = Project::new(" x");
+        backend.save_project(&old).await.unwrap();
+        let d = StorageDispatcher::new(backend);
+
+        // The name check is for new projects only. An old project stays usable.
+        let found = d.get_or_create_project(" x").await.unwrap();
+        assert_eq!(found.id, old.id);
+
+        // Lookup and delete have no name check.
+        let looked_up = d
+            .dispatch(method::GET_PROJECT, serde_json::json!({ "name": " x" }))
+            .await
+            .unwrap();
+        assert_eq!(looked_up["name"], " x");
+        d.dispatch(method::DELETE_PROJECT, serde_json::json!({ "name": " x" }))
+            .await
+            .unwrap();
+        let after = d
+            .dispatch(method::GET_PROJECT, serde_json::json!({ "name": " x" }))
+            .await
+            .unwrap();
+        assert!(after.is_null());
     }
 }

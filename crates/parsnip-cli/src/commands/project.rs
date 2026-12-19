@@ -76,7 +76,7 @@ pub async fn run(args: &ProjectArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Res
             // Created through the atomic path rather than minting an id here: if another
             // client created the same name in the meantime, reuse its id instead of
             // rebinding the name and orphaning that client's entities.
-            let mut project = ctx.storage.get_or_create_project(name).await?;
+            let mut project = ctx.project_for_create(name).await?;
             if let Some(desc) = description {
                 if project.description.is_none() {
                     project = project.with_description(desc);

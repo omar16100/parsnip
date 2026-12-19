@@ -1003,3 +1003,186 @@ fn c6_remote_read_commands_do_not_create_a_project() {
     let projects = stdout_of(remote(url).args(["project", "list"]));
     assert!(projects.contains("made"), "{projects}");
 }
+
+// ── C7: project names ──────────────────────────────────────────────────────────
+
+/// The project names of the local database, in sorted order.
+fn local_project_names(dir: &Path) -> Vec<String> {
+    let view = json_of(local(dir).args(["--format", "json", "project", "list"]));
+    let mut names: Vec<String> = view["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn c7_project_create_refuses_an_invalid_name() {
+    let dir = TempDir::new().unwrap();
+    let long_name = "x".repeat(65);
+
+    for (name, reason) in [
+        ("", "Project name cannot be empty"),
+        (" x", "Project name cannot start or end with whitespace"),
+        ("x ", "Project name cannot start or end with whitespace"),
+        (long_name.as_str(), "Project name too long"),
+    ] {
+        let result = finish(local(dir.path()).args(["project", "create", name]));
+        assert_eq!(result.code, Some(1), "{name:?}: {}", result.stdout);
+        assert!(
+            result.stderr.contains(reason),
+            "{name:?}: {}",
+            result.stderr
+        );
+    }
+    assert!(local_project_names(dir.path()).is_empty());
+
+    // A space in the middle of a name is permitted.
+    stdout_of(local(dir.path()).args(["project", "create", "my notes"]));
+    assert_eq!(local_project_names(dir.path()), ["my notes"]);
+}
+
+#[test]
+fn c7_entity_add_and_import_refuse_to_create_an_invalid_project() {
+    let dir = TempDir::new().unwrap();
+    add_local(dir.path(), "good", "x");
+
+    for name in ["", " x", "x "] {
+        let result =
+            finish(local(dir.path()).args(["-p", name, "entity", "add", "e", "--type", "note"]));
+        assert_eq!(result.code, Some(1), "{name:?}: {}", result.stdout);
+        assert!(
+            result.stderr.contains("Project name cannot"),
+            "{name:?}: {}",
+            result.stderr
+        );
+    }
+
+    let export_path = dir.path().join("export.json");
+    stdout_of(
+        local(dir.path())
+            .args(["-p", "good", "export", "-o"])
+            .arg(&export_path),
+    );
+    let result = finish(
+        local(dir.path())
+            .arg("import")
+            .arg(&export_path)
+            .args(["--target-project", " x"]),
+    );
+    assert_eq!(result.code, Some(1), "{}", result.stdout);
+    assert!(
+        result
+            .stderr
+            .contains("Project name cannot start or end with whitespace"),
+        "{}",
+        result.stderr
+    );
+
+    // The project name in an import file gets the same check.
+    let bad_file = dir.path().join("bad.json");
+    std::fs::write(
+        &bad_file,
+        r#"{"version":"1.0","projects":[{"name":"","entities":[],"relations":[]}]}"#,
+    )
+    .unwrap();
+    let result = finish(local(dir.path()).arg("import").arg(&bad_file));
+    assert_eq!(result.code, Some(1), "{}", result.stdout);
+    assert!(
+        result.stderr.contains("Project name cannot be empty"),
+        "{}",
+        result.stderr
+    );
+
+    assert_eq!(local_project_names(dir.path()), ["good"]);
+}
+
+/// Old databases can have a project with a name that is not valid now. The name check is
+/// only for new projects, so the user can still see, use and delete such a project.
+#[cfg(feature = "redb")]
+#[test]
+fn c7_old_invalid_project_names_stay_usable_and_deletable() {
+    use parsnip_core::{Entity, Project};
+    use parsnip_storage::{RedbStorage, StorageBackend};
+
+    let dir = TempDir::new().unwrap();
+
+    // The CLI refuses these names, so the storage API makes the projects.
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let storage = RedbStorage::open(dir.path().join("parsnip.redb")).unwrap();
+            for name in ["", " x"] {
+                let project = Project::new(name);
+                storage.save_project(&project).await.unwrap();
+                let entity = Entity::new(project.id.clone(), "old_entity", "note");
+                storage.save_entity(&entity).await.unwrap();
+            }
+        });
+    }
+    assert_eq!(local_project_names(dir.path()), ["", " x"]);
+
+    // Lookup works: the read commands and `entity add` to the project that exists.
+    let listed = stdout_of(local(dir.path()).args(["-p", " x", "entity", "list"]));
+    assert!(listed.contains("old_entity"), "{listed}");
+    stdout_of(local(dir.path()).args([
+        "-p",
+        " x",
+        "entity",
+        "add",
+        "new_entity",
+        "--type",
+        "note",
+    ]));
+    let stats = stdout_of(local(dir.path()).args(["project", "stats", ""]));
+    assert!(stats.contains("Entities: 1"), "{stats}");
+
+    // Delete works.
+    let deleted = stdout_of(local(dir.path()).args(["project", "delete", "", "--force"]));
+    assert!(
+        deleted.contains("Deleted project:  (1 entities"),
+        "{deleted}"
+    );
+    assert_eq!(local_project_names(dir.path()), [" x"]);
+
+    let deleted = stdout_of(local(dir.path()).args(["project", "delete", " x", "--force"]));
+    assert!(
+        deleted.contains("Deleted project:  x (2 entities"),
+        "{deleted}"
+    );
+    assert!(local_project_names(dir.path()).is_empty());
+}
+
+#[test]
+fn c7_remote_daemon_refuses_to_create_an_invalid_project() {
+    let dir = TempDir::new().unwrap();
+    let daemon = start_daemon(dir.path(), None);
+    let url = &daemon.url;
+
+    let result = finish(remote(url).args(["-p", " x", "entity", "add", "e", "--type", "note"]));
+    assert_eq!(result.code, Some(1), "{}", result.stdout);
+    assert!(
+        result
+            .stderr
+            .contains("Project name cannot start or end with whitespace"),
+        "{}",
+        result.stderr
+    );
+
+    let result = finish(remote(url).args(["project", "create", ""]));
+    assert_eq!(result.code, Some(1), "{}", result.stdout);
+    assert!(
+        result.stderr.contains("Project name cannot be empty"),
+        "{}",
+        result.stderr
+    );
+
+    let projects = stdout_of(remote(url).args(["project", "list"]));
+    assert!(projects.starts_with("No projects found"), "{projects}");
+}

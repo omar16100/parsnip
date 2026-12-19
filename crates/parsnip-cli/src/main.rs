@@ -242,7 +242,31 @@ impl AppContext {
     /// Local backends use the trait's default get-then-create: one process holds the
     /// database, so nothing races with it.
     pub async fn project_id(&self, name: &str) -> anyhow::Result<parsnip_core::ProjectId> {
-        Ok(self.storage.get_or_create_project(name).await?.id)
+        Ok(self.project_for_create(name).await?.id)
+    }
+
+    /// Resolve a project for a command that can create it: `entity add`, `project create`
+    /// and `import`.
+    ///
+    /// The name check is only for a project that this call makes. An old project with a
+    /// name that is not valid now is found and returned. The daemon makes the same check
+    /// (`StorageDispatcher::get_or_create_project`); the check here gives local mode the
+    /// same result and saves one request.
+    pub async fn project_for_create(&self, name: &str) -> anyhow::Result<parsnip_core::Project> {
+        if let Err(invalid) = parsnip_core::validate_project_name(name) {
+            return match self.storage.get_project(name).await? {
+                Some(existing) => Ok(existing),
+                None => {
+                    tracing::info!("Refused to create project '{}': {}", name, invalid);
+                    Err(anyhow::anyhow!(
+                        "Cannot create project '{}': {}",
+                        name,
+                        invalid
+                    ))
+                }
+            };
+        }
+        Ok(self.storage.get_or_create_project(name).await?)
     }
 
     /// Find the id of a project. Do not create the project.

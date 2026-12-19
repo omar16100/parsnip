@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use parsnip_core::{
     validate_batch_entities, validate_batch_relations, validate_entity_name, validate_observation,
-    validate_project_name, validate_tag, validate_traversal_depth, Direction, Entity, Project,
-    Relation, SearchMode, SearchQuery, TraversalEngine, TraversalQuery, MAX_TRAVERSAL_DEPTH,
+    validate_tag, validate_traversal_depth, Direction, Entity, Project, Relation, SearchMode,
+    SearchQuery, TraversalEngine, TraversalQuery, MAX_TRAVERSAL_DEPTH,
 };
 use parsnip_search::run_search;
 use parsnip_storage::remote::{StorageDispatcher, STORAGE_ERROR_CODE};
@@ -389,11 +389,8 @@ impl<S: StorageBackend + ?Sized + Send + Sync + 'static> McpServer<S> {
 
         let project_name = args.project_id.as_deref().unwrap_or("default");
 
-        // Validate project name
-        if let Err(e) = validate_project_name(project_name) {
-            return ToolCallResponse::error(e.to_string());
-        }
-
+        // The storage dispatcher checks the project name when it makes the project. There
+        // is no check here, so that an old project with an invalid name stays usable.
         let project = match self.get_or_create_project(project_name).await {
             Ok(p) => p,
             Err(e) => return ToolCallResponse::error(format!("Project error: {}", e)),

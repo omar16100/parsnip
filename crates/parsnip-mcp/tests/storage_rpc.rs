@@ -514,3 +514,61 @@ async fn search_tool_default_mode_stays_exact() {
         1
     );
 }
+
+/// The MCP tools make a project through the storage dispatcher, so they get its name
+/// check. An old project with an invalid name stays usable.
+#[tokio::test]
+async fn mcp_tools_do_not_create_a_project_with_an_invalid_name() {
+    let (base, backend) = spawn_daemon(None).await;
+
+    let call = |name: &'static str, arguments: serde_json::Value| {
+        let base = base.clone();
+        async move {
+            let response: serde_json::Value = reqwest::Client::new()
+                .post(format!("{base}/message"))
+                .json(&serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments}
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            response["result"].clone()
+        }
+    };
+    let entities = serde_json::json!([{"name": "e", "entityType": "note", "observations": []}]);
+
+    for project in ["", " x", "x "] {
+        let result = call(
+            "create_entities",
+            serde_json::json!({"projectId": project, "entities": entities}),
+        )
+        .await;
+        assert_eq!(result["isError"], true, "{project:?}: {result}");
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Project name cannot"), "{project:?}: {text}");
+
+        let result = call("read_graph", serde_json::json!({"projectId": project})).await;
+        assert_eq!(result["isError"], true, "{project:?}: {result}");
+    }
+    assert!(
+        backend.get_all_projects().await.unwrap().is_empty(),
+        "no project was created"
+    );
+
+    // An old project with an invalid name: the tool still adds to it.
+    let old = Project::new(" x");
+    backend.save_project(&old).await.unwrap();
+    let result = call(
+        "create_entities",
+        serde_json::json!({"projectId": " x", "entities": entities}),
+    )
+    .await;
+    assert!(result.get("isError").is_none(), "{result}");
+    assert!(backend.get_entity("e", &old.id).await.unwrap().is_some());
+}

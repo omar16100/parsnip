@@ -98,6 +98,18 @@ pub async fn run_import(args: &ImportArgs, _cli: &Cli, ctx: &AppContext) -> anyh
 
     tracing::debug!("Import format version: {}", data.version);
 
+    // Check the names of the projects that this import makes before it writes anything.
+    // Without this check, a bad name in the second project of a file stops the import
+    // after the first project is in the database.
+    for project_data in &data.projects {
+        let project_name = args.target_project.as_deref().unwrap_or(&project_data.name);
+        if let Err(invalid) = parsnip_core::validate_project_name(project_name) {
+            if ctx.storage.get_project(project_name).await?.is_none() {
+                anyhow::bail!("Cannot create project '{}': {}", project_name, invalid);
+            }
+        }
+    }
+
     let mut total_entities = 0;
     let mut total_relations = 0;
 
@@ -107,7 +119,7 @@ pub async fn run_import(args: &ImportArgs, _cli: &Cli, ctx: &AppContext) -> anyh
         // Get or create project through the atomic path (see `AppContext::project_id`), so
         // a concurrent client creating the same name cannot end up with a different id.
         let existed = ctx.storage.get_project(project_name).await?.is_some();
-        let mut project = ctx.storage.get_or_create_project(project_name).await?;
+        let mut project = ctx.project_for_create(project_name).await?;
         // Checked on the resolved project, not on `existed`: another client may have
         // created and filled it between the two calls.
         if !args.merge {
@@ -412,7 +424,7 @@ async fn import_from_knowledgegraph(args: &ImportArgs, ctx: &AppContext) -> anyh
 
     // Get project name
     let project_name = args.target_project.as_deref().unwrap_or("default");
-    let project = ctx.storage.get_or_create_project(project_name).await?;
+    let project = ctx.project_for_create(project_name).await?;
     if !args.merge {
         let entity_count = ctx.storage.get_all_entities(&project.id).await?.len();
         if entity_count > 0 {
