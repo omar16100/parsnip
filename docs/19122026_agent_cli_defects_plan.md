@@ -1,6 +1,6 @@
 # Plan: CLI defects found in agent use (19 December 2026)
 
-Status: C1 to C11, the review corrections F1 to F12 and the second review corrections G1 to G7 are done (pull request 15, 19 to 21 December 2026). The release is version 0.3.0, tag `v0.3.0`.
+Status: C1 to C11, the review corrections F1 to F12 and the second review corrections G1 to G7 are done (pull request 15, 19 to 21 December 2026). The release of version 0.3.0 is dated 21 December 2026 (tag `v0.3.0`).
 
 ## Context
 
@@ -229,3 +229,47 @@ Decisions in the second corrections:
   `concurrent_remote_clients_all_succeed` on Linux has no known cause; it did not come
   back in four later runs, and the test now prints the output of a failed client.
 - 21 December 2026: CHANGELOG date and link set for the release of 0.3.0.
+- 21 December 2026: the maintainer merged pull request 15 with a squash merge (`a9e576b`).
+  The tree of the merge commit is identical to the tree of the reviewed branch head
+  `b82773d`. CI on `main` passed. The commit ids in the tables of this document are in
+  `refs/pull/15/head`. `main` has only the squash commit `a9e576b`.
+- 21 December 2026: release 0.3.0, run 50747578994 of the release workflow.
+  - The tag `v0.3.0` started the run. The `verify` job and the three `binaries` jobs passed.
+  - The `publish` job failed at the first crate and uploaded nothing. The error was
+    `the remote server responded with an error (status 403 Forbidden): authentication failed`.
+    The release of 0.2.0 had the same error.
+  - The maintainer published the five crates from a clean checkout of `a9e576b`. The order
+    was parsnip-core, parsnip-storage, parsnip-search, parsnip-mcp, parsnip-cli.
+  - The maintainer ran `gh run rerun 50747578994 --failed` (attempt 2). `publish` skipped
+    the five versions. `release` made the GitHub release with three archives and
+    `checksums.sha256`.
+  - `homebrew` failed at the step `Checkout homebrew-tap` with `Bad credentials`. Before
+    that step it compared the three archives with `checksums.sha256` and ran the Linux
+    binary of the release (`parsnip 0.3.0`). The conclusion of the run stays `failure`
+    because of this job.
+  - The maintainer changed the formula by hand in omar16100/homebrew-tap#3.
+- 21 December 2026: release checks.
+  - The crates.io index has 0.3.0 for the five crates. Each checksum is equal to the
+    checksum of the package made from `a9e576b`.
+  - `cargo install parsnip-cli --version 0.3.0 --locked` gives `parsnip 0.3.0`.
+  - The archives agree with `checksums.sha256`.
+  - `install.sh` from `main` installs `v0.3.0` and verifies the checksum.
+  - The `sha256` values of the formula are equal to the checksums of the archives.
+  - The workflow ran `--version` on the Linux build, on the Linux archive of the release
+    and on the arm64 macOS build.
+  - Not tested: `brew install` of the formula.
+  - Not tested: the x86_64 macOS binary. No test ran it. The workflow checked only its
+    architecture.
+- Open after the release:
+  - The two repository secrets have the date 14 December 2025 and are not valid. crates.io
+    refuses `CARGO_REGISTRY_TOKEN` (403). GitHub refuses `HOMEBREW_TAP_TOKEN`
+    (`Bad credentials`). At the release of 0.2.0 that token read the tap but had no push
+    permission.
+  - Replace the two secrets before the next release. The new tap token must have write
+    access to `omar16100/homebrew-tap`. Run the workflow `Update Homebrew` with `dry_run`
+    before the next tag. That run checks the push access and pushes nothing.
+  - `Cargo.lock` has `pin-project-lite 0.2.16`, which is yanked on crates.io. Run
+    `cargo update -p pin-project-lite` (0.2.19 is not yanked).
+  - Each job shows the warning `Node.js 20 is deprecated`. Update `actions/checkout@v4`,
+    `actions/upload-artifact@v4`, `actions/download-artifact@v4` and
+    `softprops/action-gh-release@v2` before the next release.

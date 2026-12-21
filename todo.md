@@ -56,7 +56,15 @@ Second review corrections (plan section "Second review corrections"):
 - [x] G6 the stale token test uses a mutation (`348dd11`)
 - [x] G7 CHANGELOG, README, llms.txt, c4model, plan
 - [x] Pull request 15, six reviews, CI green on Linux and macOS
-- [ ] Release 0.3.0: tag `v0.3.0` after the merge (the CHANGELOG has the date and the `[0.3.0]` link)
+- [x] Release 0.3.0 (21 Dec 2026): pull request 15 merged (`a9e576b`), tag `v0.3.0`, crates.io, release assets and
+      `checksums.sha256`, formula in omar16100/homebrew-tap#3. crates.io and GitHub refused the two CI tokens.
+      The maintainer published the crates and changed the formula by hand
+- [ ] Follow-up: `Cargo.lock` has `pin-project-lite 0.2.16`, which is yanked on crates.io (a warning at `cargo package`;
+      `cargo install --locked` uses it). Run `cargo update -p pin-project-lite` (0.2.19 is not yanked)
+- [ ] Follow-up: update the actions that use Node.js 20 (`actions/checkout@v4`, `actions/upload-artifact@v4`,
+      `actions/download-artifact@v4`, `softprops/action-gh-release@v2`). Each job shows a deprecation warning
+- [ ] Follow-up: the new `HOMEBREW_TAP_TOKEN` must have write access to `omar16100/homebrew-tap`. Run `Update Homebrew`
+      with `dry_run` before the next tag
 - [ ] Follow-up: a page number above 0 has no effect in `fulltext`, `hybrid` and `fuzzy`
 - [ ] Follow-up: the SQLite backend has no atomic entity change
 - [ ] Follow-up: a client older than 0.3.0 still reads and then saves through a daemon of 0.3.0
