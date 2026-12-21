@@ -1,6 +1,6 @@
 # Plan: CLI defects found in agent use (19 December 2026)
 
-Status: C1 to C11, the review corrections F1 to F12 and the second review corrections G1 to G7 are done on branch `fix/agent-cli-defects` (30 local commits, 19 and 20 December 2026). The branch is not pushed. There is no pull request and no release.
+Status: C1 to C11, the review corrections F1 to F12 and the second review corrections G1 to G7 are done (pull request 15, 19 to 21 December 2026). The release is version 0.3.0, tag `v0.3.0`.
 
 ## Context
 
@@ -75,8 +75,8 @@ Behaviour changes for users (reason for 0.3.0): exit codes for "not found", `ent
 - C11: `cargo check -p parsnip-cli --no-default-features` did not compile on `origin/main`
   (96597e8): a build with no storage feature had no `storage` value. The C11 commit adds
   the fallback, because the gate must pass.
-- C11: the CHANGELOG has no link definition for `[0.3.0]`. The tag `v0.3.0` does not
-  exist. Add the link and the date at the release.
+- C11: the CHANGELOG got its date (21 December 2026) and the link definition for
+  `[0.3.0]` in the last commit before the merge.
 
 ## Review corrections
 
@@ -206,7 +206,6 @@ Decisions in the second corrections:
   goes through that proxy, as in 0.2.0.
 - The entity lock is one lock for all entities of a daemon. It was not measured under
   load.
-- The CHANGELOG has no link definition and no date for `[0.3.0]`.
 
 ## Status
 
@@ -223,3 +222,10 @@ Decisions in the second corrections:
   Each commit passed the three gate commands. After G7,
   `cargo check -p parsnip-cli --no-default-features` passes and
   `cargo build --release -p parsnip-cli` succeeds.
+- 20 December 2026: the branch was pushed and pull request 15 was opened. Three commits
+  corrected tests for the Linux CI job: a command argument above the 128 KiB limit of
+  Linux, a test that did not show the output of a failed client, and a fake daemon that
+  recorded a request after it sent the answer. One failure of
+  `concurrent_remote_clients_all_succeed` on Linux has no known cause; it did not come
+  back in four later runs, and the test now prints the output of a failed client.
+- 21 December 2026: CHANGELOG date and link set for the release of 0.3.0.

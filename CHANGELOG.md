@@ -9,7 +9,7 @@ share one version.
 
 ## [Unreleased]
 
-## [0.3.0] - Unreleased
+## [0.3.0] - 2026-12-21
 
 This version changes the results of the CLI for programs that read its exit code and its
 output: scripts and coding agents. An audit of the `parsnip` calls that coding agents make
@@ -395,6 +395,7 @@ First release: the five crates on crates.io and binaries for Linux x86_64 and ma
 - MCP server with 13 tools over stdio, and an HTTP/SSE transport behind the `sse` feature.
 - `install.sh` shell installer for the release binaries.
 
-[Unreleased]: https://github.com/omar16100/parsnip/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/omar16100/parsnip/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/omar16100/parsnip/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/omar16100/parsnip/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/omar16100/parsnip/releases/tag/v0.1.0

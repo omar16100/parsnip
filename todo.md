@@ -55,7 +55,8 @@ Second review corrections (plan section "Second review corrections"):
 - [x] G5 query limits in each mode; whitespace-only query is no query (`d25131b`)
 - [x] G6 the stale token test uses a mutation (`348dd11`)
 - [x] G7 CHANGELOG, README, llms.txt, c4model, plan
-- [ ] Not done: push, pull request, release 0.3.0 (set the CHANGELOG date and add the `[0.3.0]` link), install the new binary, restart the daemon
+- [x] Pull request 15, six reviews, CI green on Linux and macOS
+- [ ] Release 0.3.0: tag `v0.3.0` after the merge (the CHANGELOG has the date and the `[0.3.0]` link)
 - [ ] Follow-up: a page number above 0 has no effect in `fulltext`, `hybrid` and `fuzzy`
 - [ ] Follow-up: the SQLite backend has no atomic entity change
 - [ ] Follow-up: a client older than 0.3.0 still reads and then saves through a daemon of 0.3.0
