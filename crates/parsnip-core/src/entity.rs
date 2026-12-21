@@ -154,6 +154,18 @@ impl Entity {
         }
     }
 
+    /// Remove each observation that has this content. Give the number of observations
+    /// that were removed.
+    pub fn remove_observation(&mut self, content: &str) -> usize {
+        let before = self.observations.len();
+        self.observations.retain(|o| o.content != content);
+        let removed = before - self.observations.len();
+        if removed > 0 {
+            self.updated_at = Utc::now();
+        }
+        removed
+    }
+
     /// Check if entity has a specific tag
     pub fn has_tag(&self, tag: &str) -> bool {
         self.tags.iter().any(|t| t == tag)

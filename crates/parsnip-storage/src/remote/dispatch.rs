@@ -7,8 +7,10 @@
 
 use std::sync::Arc;
 
-use parsnip_core::limits::{validate_batch_entities, validate_batch_relations};
-use parsnip_core::{Graph, Project};
+use parsnip_core::limits::{
+    validate_batch_entities, validate_batch_relations, validate_project_name,
+};
+use parsnip_core::{Graph, Project, ProjectId};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -19,6 +21,7 @@ use super::protocol::{
     ProjectIdOnlyParams, ProjectIdParams, RelationsParams, SaveEntityParams, SaveGraphParams,
     SaveProjectParams, SaveRelationParams,
 };
+use crate::mutation::{EntityMutation, EntityMutationOutcome};
 use crate::traits::StorageBackend;
 
 /// Dispatches storage RPC methods against a local backend.
@@ -28,6 +31,10 @@ use crate::traits::StorageBackend;
 pub struct StorageDispatcher<S: StorageBackend + ?Sized> {
     backend: Arc<S>,
     project_create_lock: tokio::sync::Mutex<()>,
+    /// Held for each write of an entity: the read and the save of a mutation, a save, a
+    /// delete, a batch and a graph. Thus no write can go between the read and the save
+    /// of a mutation. No method that holds it calls a method that takes it.
+    entity_mutation_lock: tokio::sync::Mutex<()>,
 }
 
 impl<S: StorageBackend + ?Sized> StorageDispatcher<S> {
@@ -35,6 +42,7 @@ impl<S: StorageBackend + ?Sized> StorageDispatcher<S> {
         Self {
             backend,
             project_create_lock: tokio::sync::Mutex::new(()),
+            entity_mutation_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -55,9 +63,44 @@ impl<S: StorageBackend + ?Sized> StorageDispatcher<S> {
     /// same lock as storage RPC clients; a second, unlocked path would reopen the race.
     /// When the backend is itself remote (an MCP proxy), its override delegates to the
     /// daemon's atomic call, so the lock here only has to cover this process.
+    ///
+    /// The name check is only for a project that this call makes. An old project with a
+    /// name that is not valid now is found and returned, so that it stays usable.
     pub async fn get_or_create_project(&self, name: &str) -> Result<Project, WireError> {
         let _guard = self.project_create_lock.lock().await;
+        if let Err(invalid) = validate_project_name(name) {
+            return match self.backend.get_project(name).await.map_err(wire)? {
+                Some(existing) => Ok(existing),
+                None => {
+                    tracing::debug!(project = name, %invalid, "refused to create a project");
+                    Err(WireError::new("InvalidParams", invalid.to_string()))
+                }
+            };
+        }
         self.backend.get_or_create_project(name).await.map_err(wire)
+    }
+
+    /// Change one entity as one step, under the entity lock.
+    ///
+    /// Public so that the MCP tools in the same process change an entity under the same
+    /// lock as the storage RPC clients. A tool that did its own read and save lost
+    /// changes when it ran in parallel with `storage/mutate_entity`.
+    pub async fn mutate_entity(
+        &self,
+        mutation: &EntityMutation,
+    ) -> Result<EntityMutationOutcome, WireError> {
+        let _guard = self.entity_mutation_lock.lock().await;
+        self.backend.mutate_entity(mutation).await.map_err(wire)
+    }
+
+    /// Delete one entity under the entity lock. Without the lock, the save of a mutation
+    /// that read the entity before the delete put the entity back.
+    pub async fn delete_entity(&self, name: &str, project_id: &ProjectId) -> Result<(), WireError> {
+        let _guard = self.entity_mutation_lock.lock().await;
+        self.backend
+            .delete_entity(name, project_id)
+            .await
+            .map_err(wire)
     }
 
     /// Run one storage RPC call.
@@ -70,6 +113,11 @@ impl<S: StorageBackend + ?Sized> StorageDispatcher<S> {
             // ── Entities ────────────────────────────────────────────────────────────
             method::SAVE_ENTITY => {
                 let p: SaveEntityParams = parse(params)?;
+                // Under the entity lock: the save cannot go between the read and the save
+                // of a mutation. A client that reads an entity and then sends this save
+                // (a client older than 0.3.0) can still lose a change of a different
+                // client, because its read is a separate request.
+                let _guard = self.entity_mutation_lock.lock().await;
                 b.save_entity(&p.entity).await.map_err(wire)?;
                 ok(())
             }
@@ -86,10 +134,16 @@ impl<S: StorageBackend + ?Sized> StorageDispatcher<S> {
             }
             method::DELETE_ENTITY => {
                 let p: DeleteEntityParams = parse(params)?;
-                b.delete_entity(&p.name, &p.project_id)
-                    .await
-                    .map_err(wire)?;
+                self.delete_entity(&p.name, &p.project_id).await?;
                 ok(())
+            }
+
+            method::MUTATE_ENTITY => {
+                let mutation: EntityMutation = parse(params)?;
+                // One lock for all entity writes of this daemon. Without it two clients
+                // each read the same entity and each save their copy, and one change is
+                // lost.
+                ok(self.mutate_entity(&mutation).await?)
             }
 
             // ── Relations ───────────────────────────────────────────────────────────
@@ -139,12 +193,26 @@ impl<S: StorageBackend + ?Sized> StorageDispatcher<S> {
                 // entity keys embed the id, so rebinding would orphan every entity saved
                 // under the old one. Saving the same id again (e.g. a new description) is fine.
                 let _guard = self.project_create_lock.lock().await;
-                if let Some(existing) = b.get_project(&p.project.name).await.map_err(wire)? {
-                    if existing.id != p.project.id {
-                        return Err(wire(crate::error::StorageError::DuplicateProject(format!(
-                            "{} already exists with a different id",
-                            p.project.name
-                        ))));
+                match b.get_project(&p.project.name).await.map_err(wire)? {
+                    Some(existing) => {
+                        if existing.id != p.project.id {
+                            return Err(wire(crate::error::StorageError::DuplicateProject(
+                                format!("{} already exists with a different id", p.project.name),
+                            )));
+                        }
+                    }
+                    // This save makes the project, so the name gets the check of
+                    // `get_or_create_project`. A project that is there has no check: an
+                    // old project with an invalid name stays usable.
+                    None => {
+                        if let Err(invalid) = validate_project_name(&p.project.name) {
+                            tracing::debug!(
+                                project = %p.project.name,
+                                %invalid,
+                                "refused to save a new project"
+                            );
+                            return Err(WireError::new("InvalidParams", invalid.to_string()));
+                        }
                     }
                 }
                 b.save_project(&p.project).await.map_err(wire)?;
@@ -161,6 +229,8 @@ impl<S: StorageBackend + ?Sized> StorageDispatcher<S> {
             method::GET_ALL_PROJECTS => ok(b.get_all_projects().await.map_err(wire)?),
             method::DELETE_PROJECT => {
                 let p: NameParams = parse(params)?;
+                // The delete of a project deletes its entities, so it is an entity write.
+                let _guard = self.entity_mutation_lock.lock().await;
                 b.delete_project(&p.name).await.map_err(wire)?;
                 ok(())
             }
@@ -186,12 +256,14 @@ impl<S: StorageBackend + ?Sized> StorageDispatcher<S> {
                     entities: p.graph.entities,
                     relations: p.graph.relations,
                 };
+                let _guard = self.entity_mutation_lock.lock().await;
                 b.save_graph(&graph, &p.project_id).await.map_err(wire)?;
                 ok(())
             }
             method::SAVE_ENTITIES_BATCH => {
                 let p: EntitiesParams = parse(params)?;
                 validate_batch(p.entities.len(), 0)?;
+                let _guard = self.entity_mutation_lock.lock().await;
                 b.save_entities_batch(&p.entities).await.map_err(wire)?;
                 ok(())
             }
@@ -380,5 +452,183 @@ mod tests {
             .await
             .expect_err("missing project_id must error");
         assert_eq!(err.kind, "InvalidParams");
+    }
+
+    #[tokio::test]
+    async fn get_or_create_project_refuses_to_create_an_invalid_name() {
+        let d = dispatcher();
+        let long_name = "x".repeat(parsnip_core::MAX_PROJECT_NAME_LEN + 1);
+        for name in ["", " x", "x ", "\tx", long_name.as_str()] {
+            let err = d
+                .dispatch(
+                    method::GET_OR_CREATE_PROJECT,
+                    serde_json::json!({ "name": name }),
+                )
+                .await
+                .expect_err("an invalid project name must not be created");
+            assert_eq!(err.kind, "InvalidParams", "{name:?}");
+            assert!(
+                err.detail.starts_with("Project name"),
+                "{name:?}: {}",
+                err.detail
+            );
+        }
+
+        let projects = d
+            .dispatch(method::GET_ALL_PROJECTS, Value::Null)
+            .await
+            .unwrap();
+        assert_eq!(projects, serde_json::json!([]), "nothing was created");
+    }
+
+    #[tokio::test]
+    async fn get_or_create_project_still_finds_an_old_invalid_name() {
+        let backend = Arc::new(MemoryStorage::new());
+        let old = Project::new(" x");
+        backend.save_project(&old).await.unwrap();
+        let d = StorageDispatcher::new(backend);
+
+        // The name check is for new projects only. An old project stays usable.
+        let found = d.get_or_create_project(" x").await.unwrap();
+        assert_eq!(found.id, old.id);
+
+        // Lookup and delete have no name check.
+        let looked_up = d
+            .dispatch(method::GET_PROJECT, serde_json::json!({ "name": " x" }))
+            .await
+            .unwrap();
+        assert_eq!(looked_up["name"], " x");
+        d.dispatch(method::DELETE_PROJECT, serde_json::json!({ "name": " x" }))
+            .await
+            .unwrap();
+        let after = d
+            .dispatch(method::GET_PROJECT, serde_json::json!({ "name": " x" }))
+            .await
+            .unwrap();
+        assert!(after.is_null());
+    }
+
+    #[tokio::test]
+    async fn mutate_entity_gives_its_outcome_as_tagged_json() {
+        let d = dispatcher();
+        let project = d.get_or_create_project("default").await.unwrap();
+
+        let created = d
+            .dispatch(
+                method::MUTATE_ENTITY,
+                serde_json::json!({
+                    "project_id": project.id,
+                    "name": "x",
+                    "create": {"entity_type": "note"},
+                    "add_observations": ["first"],
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created, serde_json::json!({"outcome": "created"}));
+
+        let exists = d
+            .dispatch(
+                method::MUTATE_ENTITY,
+                serde_json::json!({
+                    "project_id": project.id,
+                    "name": "x",
+                    "create": {"entity_type": "note"},
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exists, serde_json::json!({"outcome": "already_exists"}));
+
+        let updated = d
+            .dispatch(
+                method::MUTATE_ENTITY,
+                serde_json::json!({
+                    "project_id": project.id,
+                    "name": "x",
+                    "add_tags": ["t"],
+                    "remove_tags": ["absent"],
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            updated,
+            serde_json::json!({
+                "outcome": "updated",
+                "changes": ["added tag: t"],
+                "missing_tags": ["absent"],
+            })
+        );
+
+        let missing = d
+            .dispatch(
+                method::MUTATE_ENTITY,
+                serde_json::json!({"project_id": project.id, "name": "absent"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing, serde_json::json!({"outcome": "not_found"}));
+
+        let err = d
+            .dispatch(method::MUTATE_ENTITY, serde_json::json!({"name": "x"}))
+            .await
+            .expect_err("a mutation with no project id must be refused");
+        assert_eq!(err.kind, "InvalidParams");
+    }
+
+    /// `storage/save_project` made a project with any name: a client that sends the RPC
+    /// directly got `" raw rpc "` into the database.
+    #[tokio::test]
+    async fn save_project_refuses_a_new_project_with_an_invalid_name() {
+        let d = dispatcher();
+        let long_name = "x".repeat(parsnip_core::MAX_PROJECT_NAME_LEN + 1);
+        for name in ["", " raw rpc ", "x ", "\tx", long_name.as_str()] {
+            let err = d
+                .dispatch(
+                    method::SAVE_PROJECT,
+                    serde_json::json!({ "project": Project::new(name) }),
+                )
+                .await
+                .expect_err("a new project with an invalid name must be refused");
+            assert_eq!(err.kind, "InvalidParams", "{name:?}");
+            assert!(
+                err.detail.starts_with("Project name"),
+                "{name:?}: {}",
+                err.detail
+            );
+        }
+        let projects = d
+            .dispatch(method::GET_ALL_PROJECTS, Value::Null)
+            .await
+            .unwrap();
+        assert_eq!(projects, serde_json::json!([]), "nothing was created");
+
+        // A valid name is saved as before.
+        d.dispatch(
+            method::SAVE_PROJECT,
+            serde_json::json!({ "project": Project::new("valid name") }),
+        )
+        .await
+        .expect("a valid new project is saved");
+    }
+
+    #[tokio::test]
+    async fn save_project_still_saves_an_old_project_with_an_invalid_name() {
+        let backend = Arc::new(MemoryStorage::new());
+        let old = Project::new(" x");
+        backend.save_project(&old).await.unwrap();
+        let d = StorageDispatcher::new(backend.clone());
+
+        // The same id with a new description: the project is not new, so no name check.
+        let described = old.clone().with_description("an old project");
+        d.dispatch(
+            method::SAVE_PROJECT,
+            serde_json::json!({ "project": described }),
+        )
+        .await
+        .expect("an old project with an invalid name stays usable");
+        let stored = backend.get_project(" x").await.unwrap().unwrap();
+        assert_eq!(stored.description.as_deref(), Some("an old project"));
     }
 }

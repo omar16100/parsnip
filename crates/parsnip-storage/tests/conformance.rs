@@ -244,6 +244,190 @@ async fn assert_backend_conformance(store: &dyn StorageBackend) {
     assert!(store.get_project("alpha").await.unwrap().is_none());
 }
 
+/// `mutate_entity` gives the same results on each backend.
+async fn assert_mutation_conformance(store: &dyn StorageBackend) {
+    use parsnip_storage::{EntityMutation, EntityMutationOutcome};
+
+    let project = store.get_or_create_project("mutations").await.unwrap();
+
+    let mut create = EntityMutation::create(project.id.clone(), "m", "note", false);
+    create.add_observations = vec!["first".into()];
+    create.add_tags = vec!["keep".into(), "drop".into()];
+    assert_eq!(
+        store.mutate_entity(&create).await.unwrap(),
+        EntityMutationOutcome::Created
+    );
+    assert_eq!(
+        store.mutate_entity(&create).await.unwrap(),
+        EntityMutationOutcome::AlreadyExists,
+        "a second create with no replace changes nothing"
+    );
+
+    let update = EntityMutation {
+        add_observations: vec!["second".into()],
+        add_tags: vec!["new".into()],
+        remove_tags: vec!["drop".into(), "absent".into()],
+        set_type: Some("final".into()),
+        ..EntityMutation::update(project.id.clone(), "m")
+    };
+    assert_eq!(
+        store.mutate_entity(&update).await.unwrap(),
+        EntityMutationOutcome::Updated {
+            changes: vec![
+                "added observation: second".into(),
+                "added tag: new".into(),
+                "removed tag: drop".into(),
+                "set type: final".into(),
+            ],
+            missing_tags: vec!["absent".into()],
+        }
+    );
+    let stored = store.get_entity("m", &project.id).await.unwrap().unwrap();
+    assert_eq!(stored.entity_type.0, "final");
+    assert_eq!(stored.tags, ["keep", "new"]);
+    let observations: Vec<&str> = stored
+        .observations
+        .iter()
+        .map(|o| o.content.as_str())
+        .collect();
+    assert_eq!(observations, ["first", "second"]);
+
+    assert_eq!(
+        store
+            .mutate_entity(&EntityMutation::update(project.id.clone(), "absent"))
+            .await
+            .unwrap(),
+        EntityMutationOutcome::NotFound
+    );
+
+    let mut replace = EntityMutation::create(project.id.clone(), "m", "note", true);
+    replace.add_observations = vec!["third".into()];
+    assert_eq!(
+        store.mutate_entity(&replace).await.unwrap(),
+        EntityMutationOutcome::Created
+    );
+    let stored = store.get_entity("m", &project.id).await.unwrap().unwrap();
+    assert_eq!(stored.observations.len(), 1);
+    assert!(stored.tags.is_empty());
+}
+
+#[tokio::test]
+async fn memory_backend_mutations_conform() {
+    assert_mutation_conformance(&MemoryStorage::new()).await;
+}
+
+#[tokio::test]
+async fn remote_backend_mutations_conform() {
+    assert_mutation_conformance(&remote_backend()).await;
+}
+
+/// A transport that records the method names and sends the calls to a dispatcher.
+struct RecordingTransport {
+    dispatcher: StorageDispatcher<MemoryStorage>,
+    methods: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl RpcTransport for RecordingTransport {
+    async fn call(&self, method: &str, params: Value) -> StorageResult<Value> {
+        self.methods.lock().unwrap().push(method.to_string());
+        self.dispatcher
+            .dispatch(method, params)
+            .await
+            .map_err(StorageError::from)
+    }
+}
+
+/// The client sends `storage/mutate_entity` only to a daemon that has `storage/v2`. For
+/// an older daemon it sends the read and the save, as clients did before.
+#[tokio::test]
+async fn remote_mutation_uses_the_new_method_only_with_the_capability() {
+    use parsnip_storage::{EntityMutation, EntityMutationOutcome};
+
+    for (capabilities, expected) in [
+        (
+            vec!["storage/v1", "storage/v2"],
+            vec!["storage/mutate_entity"],
+        ),
+        (
+            vec!["storage/v1"],
+            vec!["storage/get_entity", "storage/save_entity"],
+        ),
+    ] {
+        let transport = Arc::new(RecordingTransport {
+            dispatcher: StorageDispatcher::new(Arc::new(MemoryStorage::new())),
+            methods: std::sync::Mutex::new(Vec::new()),
+        });
+        let remote =
+            RemoteStorage::with_transport_and_capabilities(transport.clone(), &capabilities);
+        assert_eq!(remote.has_capability("storage/v2"), capabilities.len() == 2);
+
+        let project = ProjectId::new();
+        let mut create = EntityMutation::create(project.clone(), "x", "note", false);
+        create.add_observations = vec!["a fact".into()];
+        assert_eq!(
+            remote.mutate_entity(&create).await.unwrap(),
+            EntityMutationOutcome::Created,
+            "{capabilities:?}"
+        );
+        assert_eq!(*transport.methods.lock().unwrap(), expected);
+        assert!(remote.get_entity("x", &project).await.unwrap().is_some());
+    }
+}
+
+/// Many mutations of one entity at the same time through the dispatcher: each one is
+/// applied. The lock of the dispatcher makes the read and the save one step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_mutations_through_the_dispatcher_keep_each_change() {
+    use parsnip_storage::{EntityMutation, EntityMutationOutcome};
+
+    let remote = Arc::new(remote_backend());
+    let project = ProjectId::new();
+    remote
+        .mutate_entity(&EntityMutation::create(project.clone(), "x", "note", false))
+        .await
+        .unwrap();
+
+    let mut handles = Vec::new();
+    for i in 0..64 {
+        let remote = remote.clone();
+        let project = project.clone();
+        handles.push(tokio::spawn(async move {
+            let mut update = EntityMutation::update(project, "x");
+            update.add_observations = vec![format!("obs {i}")];
+            remote.mutate_entity(&update).await.unwrap()
+        }));
+    }
+    for handle in handles {
+        assert!(matches!(
+            handle.await.unwrap(),
+            EntityMutationOutcome::Updated { .. }
+        ));
+    }
+
+    let stored = remote.get_entity("x", &project).await.unwrap().unwrap();
+    assert_eq!(stored.observations.len(), 64);
+
+    // Many creates of one new name: exactly one makes the entity.
+    let mut handles = Vec::new();
+    for i in 0..32 {
+        let remote = remote.clone();
+        let project = project.clone();
+        handles.push(tokio::spawn(async move {
+            let mut create = EntityMutation::create(project, "dup", "note", false);
+            create.add_observations = vec![format!("from {i}")];
+            remote.mutate_entity(&create).await.unwrap()
+        }));
+    }
+    let mut created = 0;
+    for handle in handles {
+        if handle.await.unwrap() == EntityMutationOutcome::Created {
+            created += 1;
+        }
+    }
+    assert_eq!(created, 1);
+}
+
 #[tokio::test]
 async fn memory_backend_conforms() {
     assert_backend_conformance(&MemoryStorage::new()).await;

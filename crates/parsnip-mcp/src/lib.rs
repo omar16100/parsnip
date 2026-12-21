@@ -19,7 +19,15 @@ pub const SEARCH_METHOD: &str = "search/query";
 
 /// Capabilities advertised on `/health` so clients can detect version skew before
 /// issuing calls the daemon does not implement.
-pub const CAPABILITIES: &[&str] = &["storage/v1", "search/v1"];
+///
+/// - `storage/v1`, `search/v1`: the storage RPC and `search/query` of 0.2.0.
+/// - `search/v2` (0.3.0): `hybrid` has all exact matches, the query text is plain words,
+///   and the type and tag filters apply in each mode. A client with no `--mode` uses
+///   `hybrid` only against a daemon that has this capability.
+/// - `storage/v2` (0.3.0): the method `storage/mutate_entity`, which changes one entity
+///   under a lock of the daemon. A client uses it only against a daemon that has this
+///   capability.
+pub const CAPABILITIES: &[&str] = &["storage/v1", "search/v1", "search/v2", "storage/v2"];
 
 pub use server::McpServer;
 

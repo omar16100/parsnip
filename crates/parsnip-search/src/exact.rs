@@ -2,8 +2,9 @@
 
 use async_trait::async_trait;
 
+use crate::filter::matches_type_and_tags;
 use crate::traits::{Result, SearchEngine};
-use parsnip_core::{Entity, SearchQuery, TagMatchMode};
+use parsnip_core::{Entity, SearchQuery};
 
 /// Simple exact substring search engine (stateless)
 pub struct ExactSearchEngine;
@@ -23,44 +24,46 @@ impl ExactSearchEngine {
         parts.join(" ")
     }
 
-    fn matches_query(entity: &Entity, query: &SearchQuery) -> bool {
-        // Filter by entity type if specified
-        if !query.entity_types.is_empty() {
-            let type_match = query
-                .entity_types
-                .iter()
-                .any(|t| t.to_lowercase() == entity.entity_type.0.to_lowercase());
-            if !type_match {
-                return false;
-            }
+    /// True when the entity passes the filters of the query and has the query text.
+    ///
+    /// This is the test of one entity, with no page limit. For many entities make one
+    /// [`ExactMatcher`]: it prepares the query text one time.
+    pub fn matches(entity: &Entity, query: &SearchQuery) -> bool {
+        ExactMatcher::new(query).matches(entity)
+    }
+}
+
+/// The test of the exact engine for one query.
+///
+/// It keeps the lower-case form of the query text. Before, the engine made that form for
+/// each entity, which is slow for a long text and many entities.
+pub struct ExactMatcher<'a> {
+    query: &'a SearchQuery,
+    /// The query text in lower case. `None` for a query with no text.
+    needle: Option<String>,
+}
+
+impl<'a> ExactMatcher<'a> {
+    pub fn new(query: &'a SearchQuery) -> Self {
+        let needle = query
+            .text
+            .as_deref()
+            .filter(|text| !text.is_empty())
+            .map(str::to_lowercase);
+        Self { query, needle }
+    }
+
+    /// True when the entity passes the type and tag filters and has the query text in its
+    /// name, its type, one of its observations or one of its tags.
+    pub fn matches(&self, entity: &Entity) -> bool {
+        // The type and tag filters are the same for all engines.
+        if !matches_type_and_tags(entity, self.query) {
+            return false;
         }
-
-        // Filter by tags if specified
-        if !query.tags.is_empty() {
-            let search_tags: Vec<String> = query.tags.iter().map(|t| t.to_lowercase()).collect();
-            let entity_tags: Vec<String> = entity.tags.iter().map(|t| t.to_lowercase()).collect();
-
-            let tag_match = match query.tag_match_mode {
-                TagMatchMode::Any => search_tags.iter().any(|t| entity_tags.contains(t)),
-                TagMatchMode::All => search_tags.iter().all(|t| entity_tags.contains(t)),
-            };
-            if !tag_match {
-                return false;
-            }
+        match &self.needle {
+            Some(needle) => ExactSearchEngine::create_searchable(entity).contains(needle),
+            None => true,
         }
-
-        // Filter by text if specified
-        if let Some(ref search_text) = query.text {
-            if !search_text.is_empty() {
-                let searchable = Self::create_searchable(entity);
-                let search_lower = search_text.to_lowercase();
-                if !searchable.contains(&search_lower) {
-                    return false;
-                }
-            }
-        }
-
-        true
     }
 }
 
@@ -70,12 +73,13 @@ impl Default for ExactSearchEngine {
     }
 }
 
-#[async_trait]
-impl SearchEngine for ExactSearchEngine {
-    async fn search(&self, query: &SearchQuery, entities: &[Entity]) -> Result<Vec<Entity>> {
+impl ExactSearchEngine {
+    /// The search with no async part. The async trait method calls it.
+    pub fn search_blocking(&self, query: &SearchQuery, entities: &[Entity]) -> Vec<Entity> {
+        let matcher = ExactMatcher::new(query);
         let mut results: Vec<Entity> = entities
             .iter()
-            .filter(|entity| Self::matches_query(entity, query))
+            .filter(|entity| matcher.matches(entity))
             .cloned()
             .collect();
 
@@ -89,7 +93,14 @@ impl SearchEngine for ExactSearchEngine {
             results = Vec::new();
         }
 
-        Ok(results)
+        results
+    }
+}
+
+#[async_trait]
+impl SearchEngine for ExactSearchEngine {
+    async fn search(&self, query: &SearchQuery, entities: &[Entity]) -> Result<Vec<Entity>> {
+        Ok(self.search_blocking(query, entities))
     }
 }
 

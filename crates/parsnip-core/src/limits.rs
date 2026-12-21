@@ -44,6 +44,8 @@ pub enum ValidationError {
     ProjectNameTooLong { len: usize, max: usize },
     EmptyEntityName,
     EmptyObservation,
+    EmptyProjectName,
+    ProjectNameWhitespace,
 }
 
 impl std::fmt::Display for ValidationError {
@@ -78,6 +80,10 @@ impl std::fmt::Display for ValidationError {
             }
             Self::EmptyEntityName => write!(f, "Entity name cannot be empty"),
             Self::EmptyObservation => write!(f, "Observation cannot be empty"),
+            Self::EmptyProjectName => write!(f, "Project name cannot be empty"),
+            Self::ProjectNameWhitespace => {
+                write!(f, "Project name cannot start or end with whitespace")
+            }
         }
     }
 }
@@ -157,7 +163,19 @@ pub fn validate_traversal_depth(depth: u32) -> Result<(), ValidationError> {
 }
 
 /// Validate project name
+///
+/// Call this only where a project is made. A lookup or a delete must not call it: an old
+/// database can have a project with a name that is not valid now, and the user must be
+/// able to see and delete that project.
 pub fn validate_project_name(name: &str) -> Result<(), ValidationError> {
+    if name.is_empty() {
+        return Err(ValidationError::EmptyProjectName);
+    }
+    // A name such as " x" looks the same as "x" in most output, but it is a different
+    // project.
+    if name.starts_with(char::is_whitespace) || name.ends_with(char::is_whitespace) {
+        return Err(ValidationError::ProjectNameWhitespace);
+    }
     if name.len() > MAX_PROJECT_NAME_LEN {
         return Err(ValidationError::ProjectNameTooLong {
             len: name.len(),
@@ -183,5 +201,56 @@ mod tests {
         assert!(validate_observation("valid obs").is_ok());
         assert!(validate_observation("").is_err());
         assert!(validate_observation(&"x".repeat(100_000)).is_err());
+    }
+
+    #[test]
+    fn test_validate_project_name_accepts_usual_names() {
+        for name in ["default", "work-notes", "a", "my project", "p_1", "día"] {
+            assert!(validate_project_name(name).is_ok(), "{name:?}");
+        }
+        assert!(validate_project_name(&"x".repeat(MAX_PROJECT_NAME_LEN)).is_ok());
+    }
+
+    #[test]
+    fn test_validate_project_name_rejects_an_empty_name() {
+        assert_eq!(
+            validate_project_name(""),
+            Err(ValidationError::EmptyProjectName)
+        );
+    }
+
+    #[test]
+    fn test_validate_project_name_rejects_whitespace_at_the_start_or_the_end() {
+        for name in [" x", "x ", " x ", "\tx", "x\n", " ", "\u{a0}x"] {
+            assert_eq!(
+                validate_project_name(name),
+                Err(ValidationError::ProjectNameWhitespace),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_project_name_rejects_a_long_name() {
+        let name = "x".repeat(MAX_PROJECT_NAME_LEN + 1);
+        assert_eq!(
+            validate_project_name(&name),
+            Err(ValidationError::ProjectNameTooLong {
+                len: MAX_PROJECT_NAME_LEN + 1,
+                max: MAX_PROJECT_NAME_LEN
+            })
+        );
+    }
+
+    #[test]
+    fn test_project_name_errors_have_a_clear_text() {
+        assert_eq!(
+            ValidationError::EmptyProjectName.to_string(),
+            "Project name cannot be empty"
+        );
+        assert_eq!(
+            ValidationError::ProjectNameWhitespace.to_string(),
+            "Project name cannot start or end with whitespace"
+        );
     }
 }

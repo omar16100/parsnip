@@ -7,8 +7,9 @@ use nucleo_matcher::{
 };
 
 use crate::error::SearchResult;
+use crate::filter::matches_type_and_tags;
 use crate::traits::SearchEngine;
-use parsnip_core::{Entity, ProjectScope, SearchQuery, TagMatchMode};
+use parsnip_core::{Entity, ProjectScope, SearchQuery};
 
 /// Stateless fuzzy search engine using nucleo
 pub struct FuzzySearchEngine {
@@ -34,17 +35,10 @@ impl FuzzySearchEngine {
         parts.join(" ")
     }
 
-    fn score_entity(entity: &Entity, pattern: &str, matcher: &mut Matcher) -> Option<u32> {
-        let pat = Pattern::new(
-            pattern,
-            CaseMatching::Ignore,
-            Normalization::Smart,
-            AtomKind::Fuzzy,
-        );
-
+    fn score_entity(entity: &Entity, pattern: &Pattern, matcher: &mut Matcher) -> Option<u32> {
         let searchable = Self::create_searchable(entity);
         let mut buf = Vec::new();
-        pat.score(
+        pattern.score(
             nucleo_matcher::Utf32Str::new(&searchable, &mut buf),
             matcher,
         )
@@ -62,23 +56,8 @@ impl FuzzySearchEngine {
             return false;
         }
 
-        // Check entity type filter
-        if !query.entity_types.is_empty() && !query.entity_types.contains(&entity.entity_type.0) {
-            return false;
-        }
-
-        // Check tag filter
-        if !query.tags.is_empty() {
-            let tag_matches = match query.tag_match_mode {
-                TagMatchMode::Any => query.tags.iter().any(|t| entity.tags.contains(t)),
-                TagMatchMode::All => query.tags.iter().all(|t| entity.tags.contains(t)),
-            };
-            if !tag_matches {
-                return false;
-            }
-        }
-
-        true
+        // The type and tag filters are the same for all engines, and they ignore case.
+        matches_type_and_tags(entity, query)
     }
 }
 
@@ -88,36 +67,57 @@ impl Default for FuzzySearchEngine {
     }
 }
 
-#[async_trait]
-impl SearchEngine for FuzzySearchEngine {
-    async fn search(&self, query: &SearchQuery, entities: &[Entity]) -> SearchResult<Vec<Entity>> {
+impl FuzzySearchEngine {
+    /// The search with no async part. The async trait method calls it.
+    pub fn search_blocking(&self, query: &SearchQuery, entities: &[Entity]) -> Vec<Entity> {
         let search_text = match &query.text {
             Some(t) if !t.is_empty() => t,
             _ => {
                 // No text query, just filter by other criteria
-                return Ok(entities
+                return entities
                     .iter()
                     .filter(|e| Self::matches_filters(e, query))
+                    .take(query.pagination.limit())
                     .cloned()
-                    .collect());
+                    .collect();
             }
         };
 
         let mut matcher = Matcher::new(Config::DEFAULT);
+        // One pattern for the search. Before, the engine made the pattern from the query
+        // text for each entity.
+        let pattern = Pattern::new(
+            search_text,
+            CaseMatching::Ignore,
+            Normalization::Smart,
+            AtomKind::Fuzzy,
+        );
 
         // Score and filter entities
         let mut scored: Vec<(Entity, u32)> = entities
             .iter()
             .filter(|e| Self::matches_filters(e, query))
             .filter_map(|e| {
-                Self::score_entity(e, search_text, &mut matcher).map(|score| (e.clone(), score))
+                Self::score_entity(e, &pattern, &mut matcher).map(|score| (e.clone(), score))
             })
             .collect();
 
         // Sort by score descending
         scored.sort_by_key(|s| std::cmp::Reverse(s.1));
 
-        Ok(scored.into_iter().map(|(e, _)| e).collect())
+        // The page size is the largest number of results, as in the other engines.
+        scored
+            .into_iter()
+            .take(query.pagination.limit())
+            .map(|(e, _)| e)
+            .collect()
+    }
+}
+
+#[async_trait]
+impl SearchEngine for FuzzySearchEngine {
+    async fn search(&self, query: &SearchQuery, entities: &[Entity]) -> SearchResult<Vec<Entity>> {
+        Ok(self.search_blocking(query, entities))
     }
 }
 

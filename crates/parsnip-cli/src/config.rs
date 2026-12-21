@@ -48,6 +48,12 @@ pub struct Config {
     /// Lowest precedence: --server and PARSNIP_SERVER both win over this.
     #[serde(default)]
     pub server_url: Option<String>,
+
+    /// Path of a file that has the token for the daemon. A client reads it when there is
+    /// no `--auth-token`, no `PARSNIP_AUTH_TOKEN` and no `PARSNIP_AUTH_TOKEN_FILE`, and
+    /// only for a server on this machine (a loopback URL).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token_file: Option<PathBuf>,
 }
 
 fn default_project() -> String {
@@ -70,6 +76,7 @@ impl Default for Config {
             log_level: default_log_level(),
             output_format: default_output_format(),
             server_url: None,
+            auth_token_file: None,
         }
     }
 }
@@ -121,6 +128,10 @@ impl Config {
             "log_level" => Some(self.log_level.clone()),
             "output_format" => Some(self.output_format.clone()),
             "server_url" => self.server_url.clone(),
+            "auth_token_file" => self
+                .auth_token_file
+                .as_ref()
+                .map(|p| p.display().to_string()),
             _ => None,
         }
     }
@@ -151,6 +162,14 @@ impl Config {
                     self.server_url = Some(value.to_string());
                 }
             }
+            "auth_token_file" => {
+                // The value is a path, not the token. An empty value removes the key.
+                self.auth_token_file = if value.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(value))
+                };
+            }
             _ => anyhow::bail!("Unknown config key: {}", key),
         }
         Ok(())
@@ -164,6 +183,7 @@ impl Config {
             "log_level",
             "output_format",
             "server_url",
+            "auth_token_file",
         ]
     }
 
@@ -220,5 +240,33 @@ mod tests {
         assert!(config.set("log_level", "invalid").is_err());
         assert!(config.set("output_format", "xml").is_err());
         assert!(config.set("unknown_key", "value").is_err());
+    }
+
+    #[test]
+    fn test_auth_token_file_key() {
+        let mut config = Config::default();
+        assert_eq!(config.get("auth_token_file"), None);
+        assert!(Config::keys().contains(&"auth_token_file"));
+
+        config
+            .set("auth_token_file", "/home/user/.parsnip/daemon-token")
+            .unwrap();
+        assert_eq!(
+            config.get("auth_token_file"),
+            Some("/home/user/.parsnip/daemon-token".to_string())
+        );
+
+        let toml_str = toml::to_string_pretty(&config).unwrap();
+        let loaded: Config = toml::from_str(&toml_str).unwrap();
+        assert_eq!(
+            loaded.auth_token_file,
+            Some(PathBuf::from("/home/user/.parsnip/daemon-token"))
+        );
+
+        config.set("auth_token_file", "").unwrap();
+        assert_eq!(config.get("auth_token_file"), None);
+        // A config file from 0.2.0 has no such key.
+        let old: Config = toml::from_str("default_project = \"x\"\n").unwrap();
+        assert_eq!(old.auth_token_file, None);
     }
 }

@@ -46,6 +46,12 @@ pub mod method {
     /// Not a trait method. Makes the CLI's get-then-create project resolution atomic
     /// on the server instead of racing between clients.
     pub const GET_OR_CREATE_PROJECT: &str = "storage/get_or_create_project";
+
+    /// The read, change and save of one entity as one step on the server
+    /// (`StorageBackend::mutate_entity`). A daemon has it when its `/health` answer has
+    /// the capability `storage/v2`. Its parameters are an `EntityMutation`, and its result
+    /// is an `EntityMutationOutcome`.
+    pub const MUTATE_ENTITY: &str = "storage/mutate_entity";
 }
 
 /// JSON-RPC error code used for storage-level failures.

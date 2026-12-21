@@ -364,3 +364,384 @@ async fn search_respects_a_multi_project_scope() {
     names.sort();
     assert_eq!(names, vec!["alpha_widget", "beta_widget"]);
 }
+
+/// The `search/query` RPC and the `search_knowledge` tool call one search function, so
+/// they give the same entities in the same order for each mode.
+#[tokio::test]
+async fn search_rpc_and_search_tool_give_the_same_entities() {
+    let (base, backend) = spawn_daemon(None).await;
+    let remote = RemoteStorage::connect(&base, None).await.unwrap();
+
+    let project = backend.get_or_create_project("default").await.unwrap();
+    for (name, observation, tag) in [
+        ("alice", "engineer who likes the rust language", "Dev"),
+        ("bob", "engineer who likes the go language", "ops"),
+        ("acme", "sells language courses", "dev"),
+        ("cashflow_note", "rent table", "money"),
+    ] {
+        let mut entity = Entity::new(project.id.clone(), name, "note");
+        entity.add_observation(observation);
+        entity.add_tag(tag);
+        backend.save_entity(&entity).await.unwrap();
+    }
+    let all = backend.get_all_entities(&project.id).await.unwrap();
+
+    let cases: [(&str, Option<&str>, Option<&str>); 8] = [
+        ("hybrid", Some("language"), None),
+        ("hybrid", Some("language"), Some("DEV")),
+        ("hybrid", Some("cashfl"), None),
+        ("hybrid", Some("foo:bar"), None),
+        ("hybrid", None, Some("dev")),
+        ("fulltext", Some("rust engineer"), None),
+        ("fulltext", None, Some("dev")),
+        ("fuzzy", Some("langage"), Some("dev")),
+    ];
+
+    for (mode, text, tag) in cases {
+        let mut query = match text {
+            Some(text) => parsnip_core::SearchQuery::new(text),
+            None => parsnip_core::SearchQuery::empty(),
+        };
+        query = query
+            .with_mode(match mode {
+                "fuzzy" => parsnip_core::SearchMode::Fuzzy,
+                "fulltext" => parsnip_core::SearchMode::FullText,
+                _ => parsnip_core::SearchMode::Hybrid,
+            })
+            .in_project(project.id.clone());
+        if let Some(tag) = tag {
+            query = query.with_tag(tag);
+        }
+
+        let direct: Vec<String> = parsnip_search::run_search(&query, &all)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+
+        let over_rpc: Vec<String> = remote
+            .search(&query, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+
+        let mut arguments = serde_json::json!({"projectId": "default", "searchMode": mode});
+        if let Some(text) = text {
+            arguments["query"] = text.into();
+        }
+        if let Some(tag) = tag {
+            arguments["exactTags"] = serde_json::json!([tag]);
+        }
+        let response: serde_json::Value = reqwest::Client::new()
+            .post(format!("{base}/message"))
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "search_knowledge", "arguments": arguments}
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let text_block = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("tool result has no text: {response}"));
+        let tool_result: serde_json::Value = serde_json::from_str(text_block)
+            .unwrap_or_else(|e| panic!("tool result is not JSON ({e}): {text_block}"));
+        let over_tool: Vec<String> = tool_result["entities"]
+            .as_array()
+            .expect("entities array")
+            .iter()
+            .map(|e| e["name"].as_str().unwrap().to_string())
+            .collect();
+
+        let case = format!("mode {mode}, text {text:?}, tag {tag:?}");
+        assert_eq!(over_rpc, direct, "search/query differs: {case}");
+        assert_eq!(over_tool, direct, "search_knowledge differs: {case}");
+    }
+
+    // The filters and the fallback give results, so the comparison is not of empty lists.
+    let query = parsnip_core::SearchQuery::new("cashfl")
+        .with_mode(parsnip_core::SearchMode::Hybrid)
+        .in_project(project.id.clone());
+    let found = remote.search(&query, None).await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].name, "cashflow_note");
+}
+
+/// MCP clients that send no mode get the exact engine, as before.
+#[tokio::test]
+async fn search_tool_default_mode_stays_exact() {
+    let (base, backend) = spawn_daemon(None).await;
+    let project = backend.get_or_create_project("default").await.unwrap();
+    let mut entity = Entity::new(project.id.clone(), "alice", "note");
+    entity.add_observation("engineer who likes the rust language");
+    backend.save_entity(&entity).await.unwrap();
+
+    let call = |arguments: serde_json::Value| {
+        let base = base.clone();
+        async move {
+            let response: serde_json::Value = reqwest::Client::new()
+                .post(format!("{base}/message"))
+                .json(&serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "search_knowledge", "arguments": arguments}
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let text = response["result"]["content"][0]["text"].as_str().unwrap();
+            let result: serde_json::Value = serde_json::from_str(text).unwrap();
+            result["entities"].as_array().unwrap().len()
+        }
+    };
+
+    // The two words are not adjacent: the exact engine finds nothing, the index finds one.
+    assert_eq!(call(serde_json::json!({"query": "rust engineer"})).await, 0);
+    assert_eq!(
+        call(serde_json::json!({"query": "rust engineer", "searchMode": "hybrid"})).await,
+        1
+    );
+}
+
+/// The MCP tools make a project through the storage dispatcher, so they get its name
+/// check. An old project with an invalid name stays usable.
+#[tokio::test]
+async fn mcp_tools_do_not_create_a_project_with_an_invalid_name() {
+    let (base, backend) = spawn_daemon(None).await;
+
+    let call = |name: &'static str, arguments: serde_json::Value| {
+        let base = base.clone();
+        async move {
+            let response: serde_json::Value = reqwest::Client::new()
+                .post(format!("{base}/message"))
+                .json(&serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments}
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            response["result"].clone()
+        }
+    };
+    let entities = serde_json::json!([{"name": "e", "entityType": "note", "observations": []}]);
+
+    for project in ["", " x", "x "] {
+        let result = call(
+            "create_entities",
+            serde_json::json!({"projectId": project, "entities": entities}),
+        )
+        .await;
+        assert_eq!(result["isError"], true, "{project:?}: {result}");
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Project name cannot"), "{project:?}: {text}");
+
+        let result = call("read_graph", serde_json::json!({"projectId": project})).await;
+        assert_eq!(result["isError"], true, "{project:?}: {result}");
+    }
+    assert!(
+        backend.get_all_projects().await.unwrap().is_empty(),
+        "no project was created"
+    );
+
+    // An old project with an invalid name: the tool still adds to it.
+    let old = Project::new(" x");
+    backend.save_project(&old).await.unwrap();
+    let result = call(
+        "create_entities",
+        serde_json::json!({"projectId": " x", "entities": entities}),
+    )
+    .await;
+    assert!(result.get("isError").is_none(), "{result}");
+    assert!(backend.get_entity("e", &old.id).await.unwrap().is_some());
+}
+
+/// A stale first token and a correct fallback token: the client tries one time more and
+/// keeps the fallback for all subsequent calls.
+#[tokio::test]
+async fn fallback_token_is_tried_once_after_a_rejection() {
+    let (base, _) = spawn_daemon(Some("correct-token".into())).await;
+
+    let remote = RemoteStorage::connect_with_fallback(
+        &base,
+        Some("stale-token".into()),
+        Some("correct-token".into()),
+    )
+    .await
+    .unwrap();
+
+    assert!(remote.health_check().await.unwrap());
+    // A write after the retry: the request body went out a second time, complete.
+    let project = remote.get_or_create_project("after_retry").await.unwrap();
+    let entity = Entity::new(project.id.clone(), "kept", "note");
+    remote.save_entity(&entity).await.unwrap();
+    assert!(remote
+        .get_entity("kept", &project.id)
+        .await
+        .unwrap()
+        .is_some());
+}
+
+/// The request that gets HTTP 401 goes out a second time with the fallback token. The
+/// daemon did not run it the first time, so the change is applied one time.
+///
+/// The first call is a write that is not safe to repeat: a mutation that adds an
+/// observation. If the daemon ran it two times, the entity has the observation two times.
+#[tokio::test]
+async fn first_call_with_a_stale_token_is_a_write_and_is_applied_one_time() {
+    use parsnip_storage::{EntityMutation, EntityMutationOutcome};
+
+    let (base, backend) = spawn_daemon(Some("correct-token".into())).await;
+    let project = backend.get_or_create_project("default").await.unwrap();
+    backend
+        .save_entity(&Entity::new(project.id.clone(), "x", "note"))
+        .await
+        .unwrap();
+
+    let remote = RemoteStorage::connect_with_fallback(
+        &base,
+        Some("stale-token".into()),
+        Some("correct-token".into()),
+    )
+    .await
+    .unwrap();
+    assert!(remote.has_capability("storage/v2"));
+
+    // The first authenticated call of this client: 401, then the retry.
+    let mut add_once = EntityMutation::update(project.id.clone(), "x");
+    add_once.add_observations = vec!["added one time".into()];
+    assert_eq!(
+        remote.mutate_entity(&add_once).await.unwrap(),
+        EntityMutationOutcome::Updated {
+            changes: vec!["added observation: added one time".into()],
+            missing_tags: vec![],
+        }
+    );
+
+    let stored = backend.get_entity("x", &project.id).await.unwrap().unwrap();
+    let observations: Vec<&str> = stored
+        .observations
+        .iter()
+        .map(|o| o.content.as_str())
+        .collect();
+    assert_eq!(observations, ["added one time"]);
+
+    // A second mutation has no refusal and no retry: the client kept the token.
+    let mut add_second = EntityMutation::update(project.id.clone(), "x");
+    add_second.add_observations = vec!["second".into()];
+    remote.mutate_entity(&add_second).await.unwrap();
+    let stored = backend.get_entity("x", &project.id).await.unwrap().unwrap();
+    assert_eq!(stored.observations.len(), 2);
+}
+
+#[tokio::test]
+async fn wrong_fallback_token_gives_the_rejection_message() {
+    let (base, _) = spawn_daemon(Some("correct-token".into())).await;
+    let remote = RemoteStorage::connect_with_fallback(
+        &base,
+        Some("stale-token".into()),
+        Some("also-wrong".into()),
+    )
+    .await
+    .unwrap();
+
+    let err = remote.health_check().await.expect_err("two wrong tokens");
+    assert!(err.to_string().contains("rejected the token"), "{err}");
+    // The second call does not loop: there is no token left to try.
+    let err = remote.health_check().await.expect_err("still wrong");
+    assert!(err.to_string().contains("rejected the token"), "{err}");
+}
+
+#[tokio::test]
+async fn no_first_token_and_a_correct_fallback_is_accepted() {
+    let (base, _) = spawn_daemon(Some("correct-token".into())).await;
+    let remote = RemoteStorage::connect_with_fallback(&base, None, Some("correct-token".into()))
+        .await
+        .unwrap();
+    assert!(remote.health_check().await.unwrap());
+}
+
+/// The index build and the search of the daemon run on a blocking thread. On the async
+/// thread they stopped all other requests of the daemon for the time of the search.
+#[tokio::test]
+async fn daemon_search_does_not_block_the_async_thread() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryStorage::new());
+    let project = backend.get_or_create_project("default").await.unwrap();
+    for i in 0..3000 {
+        let mut entity = Entity::new(project.id.clone(), format!("entity_{i:04}"), "note");
+        entity.add_observation(format!(
+            "kernel notes number {i} about scheduling and memory"
+        ));
+        backend.save_entity(&entity).await.unwrap();
+    }
+    let server = McpServer::new(backend);
+
+    // This test has one async thread. A task that counts time can only run while the
+    // search is not on that thread.
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let ticker = {
+        let ticks = ticks.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                ticks.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+    };
+
+    let query = parsnip_core::SearchQuery::new("kernel")
+        .with_mode(parsnip_core::SearchMode::Hybrid)
+        .in_project(project.id.clone());
+    let requests = [
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "search/query",
+            "params": {"query": query}
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "search_knowledge", "arguments": {
+                "projectId": "default", "query": "kernel", "searchMode": "hybrid"
+            }}
+        }),
+    ];
+    for request in requests {
+        let method = request["method"].as_str().unwrap().to_string();
+        let request: parsnip_mcp::transport::JsonRpcRequest =
+            serde_json::from_value(request).unwrap();
+
+        let before = ticks.load(Ordering::SeqCst);
+        let response = server.handle_request_public(request).await;
+        let during = ticks.load(Ordering::SeqCst) - before;
+
+        let response = serde_json::to_value(&response).unwrap();
+        assert!(
+            response.get("error").is_none_or(|e| e.is_null()),
+            "{response}"
+        );
+        assert!(
+            during >= 2,
+            "{method}: the time task ran {during} times during the search, so the search \
+             was on the async thread"
+        );
+    }
+    ticker.abort();
+}

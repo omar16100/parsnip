@@ -52,19 +52,21 @@ pub trait Render: Serialize {
 /// Exits with status 2 when the format cannot represent the view, rather than emitting
 /// something that looks like data but is not.
 pub fn emit<V: Render>(view: &V, format: OutputFormat) -> anyhow::Result<()> {
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
+    // The write errors of this writer have the marker for a closed pipe.
+    let mut out = crate::out::stdout();
 
     match format {
         OutputFormat::Table => view.table(&mut out)?,
         OutputFormat::Json => {
-            serde_json::to_writer_pretty(&mut out, view)?;
-            writeln!(out)?;
+            // Made in memory first: a write error then is an `io::Error`, and `main` can
+            // see a closed pipe. `to_writer_pretty` puts it in a `serde_json::Error`.
+            let text = serde_json::to_string_pretty(view)?;
+            writeln!(out, "{text}")?;
         }
         OutputFormat::Csv => match view.csv(&mut out) {
             Some(result) => result?,
             None => {
-                eprintln!(
+                crate::out::errln!(
                     "csv output is not supported for this command; it has no row shape. \
                      Use --format json."
                 );
@@ -72,7 +74,7 @@ pub fn emit<V: Render>(view: &V, format: OutputFormat) -> anyhow::Result<()> {
             }
         },
         OutputFormat::Graphml => {
-            eprintln!("graphml output is only supported by `parsnip export`.");
+            crate::out::errln!("graphml output is only supported by `parsnip export`.");
             std::process::exit(2);
         }
     }
@@ -367,6 +369,14 @@ impl Render for SearchView {
                 self.scope,
                 self.results.len()
             )?,
+            // A search by type only. A search by tag keeps the heading of 0.2.0.
+            None if self.tags.is_empty() && self.entity_type.is_some() => writeln!(
+                w,
+                "Search results for type '{}' in {} ({} found):",
+                self.entity_type.as_deref().unwrap_or_default(),
+                self.scope,
+                self.results.len()
+            )?,
             None => writeln!(
                 w,
                 "Search results for tags {:?} in {} ({} found):",
@@ -377,12 +387,18 @@ impl Render for SearchView {
         }
 
         for hit in &self.results {
+            let project = if self.show_project {
+                format!(" @{}", hit.project)
+            } else {
+                String::new()
+            };
             writeln!(
                 w,
-                "  {} ({}){}",
+                "  {} ({}){}{}",
                 hit.name,
                 hit.entity_type,
-                tag_suffix(&hit.tags)
+                tag_suffix(&hit.tags),
+                project
             )?;
             for rel in &hit.relations {
                 writeln!(
@@ -397,9 +413,19 @@ impl Render for SearchView {
 
     fn csv(&self, w: &mut dyn Write) -> Option<io::Result<()>> {
         Some((|| {
-            csv_row(w, &["name", "type", "tags"])?;
+            // The project is the last column, so the first three columns stay where a
+            // script that reads 0.2.0 output expects them.
+            csv_row(w, &["name", "type", "tags", "project"])?;
             for hit in &self.results {
-                csv_row(w, &[&hit.name, &hit.entity_type, &hit.tags.join(";")])?;
+                csv_row(
+                    w,
+                    &[
+                        &hit.name,
+                        &hit.entity_type,
+                        &hit.tags.join(";"),
+                        &hit.project,
+                    ],
+                )?;
             }
             Ok(())
         })())
@@ -569,13 +595,16 @@ mod tests {
             name: "alice".into(),
             entity_type: "person".into(),
             tags: vec!["dev".into()],
+            project: "default".into(),
             relations: vec![],
         };
 
         let by_query = SearchView {
             query: Some("likes".into()),
             tags: vec![],
+            entity_type: None,
             scope: "default".into(),
+            show_project: false,
             results: vec![hit()],
         };
         assert!(
@@ -585,7 +614,9 @@ mod tests {
         let by_tag = SearchView {
             query: None,
             tags: vec!["dev".into()],
+            entity_type: None,
             scope: "default".into(),
+            show_project: false,
             results: vec![hit()],
         };
         assert!(
@@ -594,5 +625,63 @@ mod tests {
             "{}",
             render_table(&by_tag)
         );
+    }
+
+    fn search_view(show_project: bool) -> SearchView {
+        SearchView {
+            query: Some("router".into()),
+            tags: vec![],
+            entity_type: None,
+            scope: if show_project { "all projects" } else { "work" }.into(),
+            show_project,
+            results: vec![
+                SearchHit {
+                    name: "router".into(),
+                    entity_type: "device".into(),
+                    tags: vec!["net".into()],
+                    project: "work".into(),
+                    relations: vec![SearchHitRelation {
+                        direction: "->",
+                        other: "switch".into(),
+                        relation_type: "feeds".into(),
+                    }],
+                },
+                SearchHit {
+                    name: "router".into(),
+                    entity_type: "device".into(),
+                    tags: vec![],
+                    project: "home".into(),
+                    relations: vec![],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn search_table_shows_the_project_only_for_a_search_in_all_projects() {
+        assert_eq!(
+            render_table(&search_view(true)),
+            "Search results for 'router' in all projects (2 found):\n  \
+             router (device) [net] @work\n    -> switch (feeds)\n  router (device) @home\n"
+        );
+        assert_eq!(
+            render_table(&search_view(false)),
+            "Search results for 'router' in work (2 found):\n  \
+             router (device) [net]\n    -> switch (feeds)\n  router (device)\n"
+        );
+    }
+
+    #[test]
+    fn search_csv_and_json_have_the_project_in_each_format() {
+        for show_project in [true, false] {
+            assert_eq!(
+                render_csv(&search_view(show_project)).unwrap(),
+                "name,type,tags,project\nrouter,device,net,work\nrouter,device,,home\n"
+            );
+            let json = serde_json::to_value(search_view(show_project)).unwrap();
+            assert_eq!(json["results"][0]["project"], "work");
+            assert_eq!(json["results"][1]["project"], "home");
+            assert!(json.get("show_project").is_none(), "{json}");
+        }
     }
 }

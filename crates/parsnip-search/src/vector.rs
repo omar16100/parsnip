@@ -3,8 +3,9 @@
 use async_trait::async_trait;
 
 use crate::error::SearchResult;
+use crate::filter::matches_type_and_tags;
 use crate::traits::SearchEngine;
-use parsnip_core::{Entity, ProjectScope, SearchQuery, TagMatchMode};
+use parsnip_core::{Entity, ProjectScope, SearchQuery};
 
 /// Stateless vector search engine using cosine similarity
 pub struct VectorSearchEngine {
@@ -52,23 +53,8 @@ impl VectorSearchEngine {
             return false;
         }
 
-        // Check entity type filter
-        if !query.entity_types.is_empty() && !query.entity_types.contains(&entity.entity_type.0) {
-            return false;
-        }
-
-        // Check tag filter
-        if !query.tags.is_empty() {
-            let tag_matches = match query.tag_match_mode {
-                TagMatchMode::Any => query.tags.iter().any(|t| entity.tags.contains(t)),
-                TagMatchMode::All => query.tags.iter().all(|t| entity.tags.contains(t)),
-            };
-            if !tag_matches {
-                return false;
-            }
-        }
-
-        true
+        // The type and tag filters are the same for all engines, and they ignore case.
+        matches_type_and_tags(entity, query)
     }
 }
 

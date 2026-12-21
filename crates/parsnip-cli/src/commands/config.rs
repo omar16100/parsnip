@@ -3,6 +3,7 @@
 use clap::{Args, Subcommand};
 
 use crate::config::{config_file_path, Config};
+use crate::out::{errln, outln};
 
 #[derive(Args)]
 pub struct ConfigArgs {
@@ -49,10 +50,12 @@ pub async fn run(args: &ConfigArgs) -> anyhow::Result<()> {
 fn run_get(key: &str) -> anyhow::Result<()> {
     let config = Config::load();
     match config.get(key) {
-        Some(value) => println!("{}", value),
+        Some(value) => outln!("{}", value)?,
+        // A key that the config has, with no value. It is not an unknown key.
+        None if Config::keys().contains(&key) => outln!("(not set)")?,
         None => {
-            eprintln!("Unknown config key: {}", key);
-            eprintln!("Available keys: {}", Config::keys().join(", "));
+            errln!("Unknown config key: {}", key);
+            errln!("Available keys: {}", Config::keys().join(", "));
             std::process::exit(1);
         }
     }
@@ -63,23 +66,23 @@ fn run_set(key: &str, value: &str) -> anyhow::Result<()> {
     let mut config = Config::load();
     config.set(key, value)?;
     config.save()?;
-    println!("Set {} = {}", key, value);
+    outln!("Set {} = {}", key, value)?;
     Ok(())
 }
 
 fn run_list() -> anyhow::Result<()> {
     let config = Config::load();
-    println!("Config file: {}", config_file_path().display());
-    println!();
+    outln!("Config file: {}", config_file_path().display())?;
+    outln!()?;
     for key in Config::keys() {
         let value = config.get(key).unwrap_or_else(|| "(not set)".to_string());
-        println!("{} = {}", key, value);
+        outln!("{} = {}", key, value)?;
     }
     Ok(())
 }
 
 fn run_path() -> anyhow::Result<()> {
-    println!("{}", config_file_path().display());
+    outln!("{}", config_file_path().display())?;
     Ok(())
 }
 
@@ -95,6 +98,6 @@ fn run_init(force: bool) -> anyhow::Result<()> {
 
     let config = Config::default();
     config.save()?;
-    println!("Created config file at {}", path.display());
+    outln!("Created config file at {}", path.display())?;
     Ok(())
 }

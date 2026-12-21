@@ -3,11 +3,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
+mod auth;
 mod commands;
 mod config;
+mod exit;
+mod out;
 mod view;
 
 use commands::{completions, config as config_cmd, entity, io, project, relation, search};
@@ -31,7 +34,7 @@ use parsnip_storage::remote::client::RemoteStorage;
     about = "Memory management platform for AI assistants"
 )]
 pub struct Cli {
-    /// Project namespace
+    /// Project namespace. Only `entity add`, `project create` and `import` create it
     #[arg(short, long, default_value = "default", global = true)]
     pub project: String,
 
@@ -69,7 +72,9 @@ pub struct Cli {
 
     // hide_env_values: clap otherwise prints the variable's value in --help, which would
     // put the token into any pasted help output.
-    /// Bearer token: required by `serve` for non-localhost, sent by remote-mode clients
+    /// Bearer token: required by `serve` for non-localhost, sent by remote-mode clients.
+    /// For a server on this machine, clients with no token here read it from the file in
+    /// PARSNIP_AUTH_TOKEN_FILE or in the config key auth_token_file
     #[arg(
         long,
         env = "PARSNIP_AUTH_TOKEN",
@@ -155,7 +160,37 @@ pub struct AppContext {
     pub remote: Option<Arc<RemoteStorage>>,
 }
 
+/// Open the local database of this build. One function for each storage feature, so
+/// that a build with no storage feature (`--no-default-features`) also compiles.
+#[cfg(feature = "redb")]
+fn open_local_storage(data_dir: &Path) -> anyhow::Result<Arc<Storage>> {
+    create_secure_dir(data_dir)?;
+    let db_path = data_dir.join("parsnip.redb");
+    tracing::debug!("Using ReDB database at: {:?}", db_path);
+    let storage = RedbStorage::open(&db_path).map_err(|e| explain_lock_error(e, &db_path))?;
+    Ok(Arc::new(storage))
+}
+
+#[cfg(all(feature = "sqlite", not(feature = "redb")))]
+fn open_local_storage(data_dir: &Path) -> anyhow::Result<Arc<Storage>> {
+    create_secure_dir(data_dir)?;
+    let db_path = data_dir.join("parsnip.sqlite");
+    tracing::debug!("Using SQLite database at: {:?}", db_path);
+    Ok(Arc::new(SqliteStorage::open(&db_path)?))
+}
+
+/// A build with no storage feature has no local database. `config` and `completions`
+/// work, and with the `remote` feature all commands work against a daemon.
+#[cfg(not(any(feature = "redb", feature = "sqlite")))]
+fn open_local_storage(_data_dir: &Path) -> anyhow::Result<Arc<Storage>> {
+    anyhow::bail!(
+        "This build has no local storage backend. Build parsnip with the `redb` or the \
+         `sqlite` feature."
+    )
+}
+
 /// Create directory with secure permissions (0700 on Unix)
+#[cfg(any(feature = "redb", feature = "sqlite"))]
 fn create_secure_dir(path: &Path) -> std::io::Result<()> {
     if path.exists() {
         return Ok(());
@@ -179,10 +214,26 @@ fn create_secure_dir(path: &Path) -> std::io::Result<()> {
 }
 
 impl AppContext {
-    pub async fn new(cli: &Cli, server_url: Option<&str>) -> anyhow::Result<Self> {
+    /// `token_sources` gives the token of the client role. Local mode does not read it.
+    pub async fn new(
+        cli: &Cli,
+        server_url: Option<&str>,
+        token_sources: &auth::TokenSources,
+    ) -> anyhow::Result<Self> {
         #[cfg(feature = "remote")]
         if let Some(url) = server_url {
-            let remote = Arc::new(RemoteStorage::connect(url, cli.auth_token.clone()).await?);
+            let client_token = token_sources.resolve(url)?;
+            let remote = Arc::new(
+                RemoteStorage::connect_with_options(
+                    url,
+                    parsnip_storage::remote::ConnectOptions {
+                        auth_token: client_token.token,
+                        fallback_token: client_token.fallback,
+                        rejected_token_note: client_token.rejected_token_note,
+                    },
+                )
+                .await?,
+            );
             tracing::debug!(url, "using remote storage");
             return Ok(Self {
                 storage: remote.clone(),
@@ -190,26 +241,14 @@ impl AppContext {
             });
         }
         #[cfg(not(feature = "remote"))]
-        if server_url.is_some() {
-            anyhow::bail!("--server needs a build with the `remote` feature");
+        {
+            let _ = token_sources;
+            if server_url.is_some() {
+                anyhow::bail!("--server needs a build with the `remote` feature");
+            }
         }
 
-        let data_dir = cli.data_dir();
-        create_secure_dir(&data_dir)?;
-
-        #[cfg(feature = "redb")]
-        let storage = {
-            let db_path = data_dir.join("parsnip.redb");
-            tracing::debug!("Using ReDB database at: {:?}", db_path);
-            RedbStorage::open(&db_path).map_err(|e| explain_lock_error(e, &db_path))?
-        };
-
-        #[cfg(all(feature = "sqlite", not(feature = "redb")))]
-        let storage = {
-            let db_path = data_dir.join("parsnip.sqlite");
-            tracing::debug!("Using SQLite database at: {:?}", db_path);
-            SqliteStorage::open(&db_path)?
-        };
+        let storage = open_local_storage(&cli.data_dir())?;
 
         // Full-text search is built on demand by the search command, not here.
         //
@@ -223,7 +262,7 @@ impl AppContext {
         // was providing freshness rather than reuse.
 
         Ok(Self {
-            storage: Arc::new(storage),
+            storage,
             #[cfg(feature = "remote")]
             remote: None,
         })
@@ -241,7 +280,46 @@ impl AppContext {
     /// Local backends use the trait's default get-then-create: one process holds the
     /// database, so nothing races with it.
     pub async fn project_id(&self, name: &str) -> anyhow::Result<parsnip_core::ProjectId> {
-        Ok(self.storage.get_or_create_project(name).await?.id)
+        Ok(self.project_for_create(name).await?.id)
+    }
+
+    /// Resolve a project for a command that can create it: `entity add`, `project create`
+    /// and `import`.
+    ///
+    /// The name check is only for a project that this call makes. An old project with a
+    /// name that is not valid now is found and returned. The daemon makes the same check
+    /// (`StorageDispatcher::get_or_create_project`); the check here gives local mode the
+    /// same result and saves one request.
+    pub async fn project_for_create(&self, name: &str) -> anyhow::Result<parsnip_core::Project> {
+        if let Err(invalid) = parsnip_core::validate_project_name(name) {
+            return match self.storage.get_project(name).await? {
+                Some(existing) => Ok(existing),
+                None => {
+                    tracing::info!("Refused to create project '{}': {}", name, invalid);
+                    Err(anyhow::anyhow!(
+                        "Cannot create project '{}': {}",
+                        name,
+                        invalid
+                    ))
+                }
+            };
+        }
+        Ok(self.storage.get_or_create_project(name).await?)
+    }
+
+    /// Find the id of a project. Do not create the project.
+    ///
+    /// All commands that only read, and all commands that change something that must be
+    /// there, use this lookup. Only `entity add`, `project create` and `import` create a
+    /// project. Before 0.3.0 each command with a new `-p` name created that project, and a
+    /// typing error in the name left an empty project in the database.
+    pub async fn find_project_id(
+        &self,
+        name: &str,
+    ) -> anyhow::Result<Option<parsnip_core::ProjectId>> {
+        let project = self.storage.get_project(name).await?;
+        tracing::debug!(project = name, found = project.is_some(), "project lookup");
+        Ok(project.map(|p| p.id))
     }
 }
 
@@ -372,20 +450,35 @@ async fn resolve_bind(
 // CLI commands use a current_thread runtime for faster cold start; `serve` needs a
 // multi-threaded one because it is a daemon handling concurrent clients whose storage
 // calls block on redb I/O.
-fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+fn main() -> std::process::ExitCode {
+    // `Cli::parse()` gives one value for `--auth-token` and `PARSNIP_AUTH_TOKEN`. The
+    // matches also tell which of the two it came from, and the token retry needs that.
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    let token_from_env =
+        matches.value_source("auth_token") == Some(clap::parser::ValueSource::EnvVariable);
 
-    let runtime = match &cli.command {
+    let result = start_runtime(&cli).and_then(|runtime| runtime.block_on(run(cli, token_from_env)));
+
+    // A handler that printed its own message returns `SilentExit`. All other errors get
+    // one `Error:` line on stderr, as before.
+    let (code, text) = exit::outcome(&result);
+    if let Some(text) = text {
+        out::errln!("{text}");
+    }
+    std::process::ExitCode::from(u8::try_from(code).unwrap_or(1))
+}
+
+fn start_runtime(cli: &Cli) -> anyhow::Result<tokio::runtime::Runtime> {
+    Ok(match &cli.command {
         Commands::Serve(_) => tokio::runtime::Runtime::new()?,
         _ => tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?,
-    };
-
-    runtime.block_on(run(cli))
+    })
 }
 
-async fn run(cli: Cli) -> anyhow::Result<()> {
+async fn run(cli: Cli, token_from_env: bool) -> anyhow::Result<()> {
     // Set up logging based on verbosity
     let filter = match cli.verbose {
         0 if cli.quiet => "error",
@@ -402,7 +495,10 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             fmt::layer()
                 .with_writer(std::io::stderr)
                 // No colour codes in log files (e.g. a launchd daemon's StandardErrorPath).
-                .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr())),
+                .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+                // The layer reports a failed write with `eprintln!`. With a closed stderr
+                // that panics, and the release build then ends with SIGABRT.
+                .log_internal_errors(false),
         )
         .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| filter.into()))
         .init();
@@ -425,18 +521,34 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     // has a clap default, so an unset flag is indistinguishable from an explicit
     // `-p default`, and silently preferring the config value would change which project
     // every existing command operates on.
+    //
+    // The key `auth_token_file` is also read, but only by a remote client (see `auth`).
+    let config = if cli.local {
+        config::Config::default()
+    } else {
+        config::Config::load()
+    };
     let server_url = if cli.local {
         None
     } else {
-        cli.server
-            .clone()
-            .or_else(|| config::Config::load().server_url)
+        cli.server.clone().or_else(|| config.server_url.clone())
+    };
+
+    // The inputs for the client token. The server role below does not use them: `serve`
+    // with the SSE transport takes its token only from the flag or from the variable.
+    let token_sources = auth::TokenSources {
+        explicit: cli.auth_token.clone(),
+        explicit_from_env: token_from_env,
+        env_file: std::env::var_os("PARSNIP_AUTH_TOKEN_FILE")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from),
+        config_file: config.auth_token_file.clone(),
     };
 
     // Refuse an output format the command cannot render before anything runs, so a
     // mutation is never performed and then reported as a usage error.
     if let Err(message) = check_format(&cli.command, cli.format) {
-        eprintln!("{message}");
+        out::errln!("{message}");
         std::process::exit(2);
     }
 
@@ -450,7 +562,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     };
 
     // Initialize storage
-    let ctx = AppContext::new(&cli, server_url.as_deref()).await?;
+    let ctx = AppContext::new(&cli, server_url.as_deref(), &token_sources).await?;
 
     match &cli.command {
         Commands::Entity(args) => entity::run(args, &cli, &ctx).await?,
@@ -460,6 +572,20 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Commands::Import(args) => io::run_import(args, &cli, &ctx).await?,
         Commands::Export(args) => io::run_export(args, &cli, &ctx).await?,
         Commands::Serve(args) => {
+            // A server whose storage is a daemon is a proxy. Its tools change an entity
+            // through `mutate_entity`; an older daemon does not have that method.
+            #[cfg(feature = "remote")]
+            if let Some(remote) = &ctx.remote {
+                use parsnip_storage::remote::client::CAPABILITY_STORAGE_V2;
+                if !remote.has_capability(CAPABILITY_STORAGE_V2) {
+                    tracing::warn!(
+                        "The daemon is older than this proxy (it has no {}). Each change \
+                         of an entity is a read and then a save in two requests: a \
+                         parallel change of the same entity can be lost.",
+                        CAPABILITY_STORAGE_V2
+                    );
+                }
+            }
             let server = Arc::new(McpServer::new(ctx.storage.clone()));
             match args.transport.as_str() {
                 #[cfg(feature = "sse")]

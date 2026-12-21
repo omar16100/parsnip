@@ -4,7 +4,7 @@
 //! pointing the CLI at a daemon needs no changes in those handlers.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use super::protocol::{method, GraphPayload, WireError};
 use crate::error::{StorageError, StorageResult};
+use crate::mutation::{EntityMutation, EntityMutationOutcome};
 use crate::traits::StorageBackend;
 
 /// Largest number of items sent in one batch request.
@@ -49,7 +50,8 @@ struct RpcRequest<'a> {
     jsonrpc: &'a str,
     id: u64,
     method: &'a str,
-    params: Value,
+    // Borrowed: a request that the daemon refuses with HTTP 401 can go out a second time.
+    params: &'a Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -69,13 +71,64 @@ struct RpcError {
     data: Option<Value>,
 }
 
+/// The message for a token that the daemon refuses.
+const TOKEN_REJECTED: &str = "parsnip daemon rejected the token; check --auth-token, \
+     PARSNIP_AUTH_TOKEN, PARSNIP_AUTH_TOKEN_FILE or the auth_token_file config key";
+
+/// The result of one HTTP exchange that did not give a JSON-RPC result.
+enum CallFailure {
+    /// HTTP 401. The daemon did not run the request, so a second try is safe.
+    Unauthorized,
+    Other(StorageError),
+}
+
+/// True when the host of the URL is this machine: `localhost` or a loopback address
+/// (`127.0.0.1`, `::1`).
+///
+/// The fallback token is a local secret. This check is the reason that it does not go to a
+/// different host.
+pub fn is_loopback_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    match parsed.host_str() {
+        Some(host) => {
+            let host = host.trim_start_matches('[').trim_end_matches(']');
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        }
+        None => false,
+    }
+}
+
 /// JSON-RPC over HTTP against a `parsnip serve --transport sse` daemon.
 pub struct HttpTransport {
     client: reqwest::Client,
+    base_url: String,
     message_url: String,
     health_url: String,
-    auth_token: Option<String>,
+    /// The token of the current requests. A successful fallback replaces it.
+    auth_token: RwLock<Option<String>>,
+    /// A second token for one retry after HTTP 401. See [`Self::with_fallback_token`].
+    fallback_token: Mutex<Option<String>>,
+    /// More text for the message when the daemon refuses the token.
+    rejected_token_note: Option<String>,
     next_id: AtomicU64,
+}
+
+/// The tokens for a connection to a daemon. See [`RemoteStorage::connect_with_options`].
+// No `Debug`: a value of this type holds the token.
+#[derive(Default)]
+pub struct ConnectOptions {
+    /// The token for the requests. `None` sends no token.
+    pub auth_token: Option<String>,
+    /// A second token for one retry. See [`HttpTransport::with_fallback_token`].
+    pub fallback_token: Option<String>,
+    /// More text for the message when the daemon refuses the token, for example the
+    /// reason that a configured token was not sent.
+    pub rejected_token_note: Option<String>,
 }
 
 impl HttpTransport {
@@ -97,20 +150,100 @@ impl HttpTransport {
 
         // No redirects: the daemon never issues one, and reqwest keeps the Authorization
         // header across a same-host redirect even when it downgrades https to http.
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::none());
+        // A daemon on this machine is reached directly. With `HTTP_PROXY` in the
+        // environment the request, and its token, went to the proxy.
+        if is_loopback_url(base) {
+            builder = builder.no_proxy();
+        }
+        let client = builder
             .build()
             .map_err(|e| StorageError::Remote(format!("could not build HTTP client: {e}")))?;
 
         Ok(Self {
             client,
+            base_url: base.to_string(),
             message_url: format!("{base}/message"),
             health_url: format!("{base}/health"),
-            auth_token,
+            auth_token: RwLock::new(auth_token),
+            fallback_token: Mutex::new(None),
+            rejected_token_note: None,
             next_id: AtomicU64::new(1),
         })
+    }
+
+    /// Set a second token. The transport tries it one time when the daemon answers
+    /// HTTP 401, and keeps it for all subsequent requests.
+    ///
+    /// The use is a stale `PARSNIP_AUTH_TOKEN` in the environment of a client, while the
+    /// token file of the local daemon has the current token.
+    ///
+    /// The transport ignores the fallback when the host of the URL is not this machine,
+    /// when the fallback is empty, or when it is the same as the first token. Thus the
+    /// local secret does not go to a different host.
+    pub fn with_fallback_token(self, fallback_token: Option<String>) -> Self {
+        let usable = fallback_token.filter(|fallback| {
+            let same_as_first = self
+                .auth_token
+                .read()
+                .is_ok_and(|current| current.as_deref() == Some(fallback.as_str()));
+            if fallback.is_empty() || same_as_first {
+                return false;
+            }
+            if !is_loopback_url(&self.base_url) {
+                tracing::debug!(
+                    url = %self.base_url,
+                    "ignored the fallback token: the daemon is not on a loopback address"
+                );
+                return false;
+            }
+            true
+        });
+        if let Ok(mut slot) = self.fallback_token.lock() {
+            *slot = usable;
+        }
+        self
+    }
+
+    /// Add text to the message for a token that the daemon refuses.
+    pub fn with_rejected_token_note(mut self, note: Option<String>) -> Self {
+        self.rejected_token_note = note;
+        self
+    }
+
+    /// The error for HTTP 401.
+    fn token_rejected(&self) -> StorageError {
+        StorageError::Remote(match &self.rejected_token_note {
+            Some(note) => format!("{TOKEN_REJECTED}. {note}"),
+            None => TOKEN_REJECTED.to_string(),
+        })
+    }
+
+    /// True when a fallback token is ready for a retry.
+    pub fn has_fallback_token(&self) -> bool {
+        self.fallback_token.lock().is_ok_and(|slot| slot.is_some())
+    }
+
+    fn current_token(&self) -> Option<String> {
+        self.auth_token.read().ok().and_then(|token| token.clone())
+    }
+
+    /// Find the token for a second try of a request that got HTTP 401 with `used`.
+    ///
+    /// If a different task replaced the token after this request started, the new token
+    /// is the answer. If not, the fallback token is taken (one time for the process) and
+    /// becomes the token of all subsequent requests.
+    fn token_for_retry(&self, used: Option<&str>) -> Option<String> {
+        let mut current = self.auth_token.write().ok()?;
+        if current.as_deref() != used {
+            return current.clone();
+        }
+        let fallback = self.fallback_token.lock().ok()?.take()?;
+        *current = Some(fallback.clone());
+        Some(fallback)
     }
 
     /// Ask the daemon what it supports.
@@ -141,9 +274,14 @@ impl HttpTransport {
     }
 }
 
-#[async_trait]
-impl RpcTransport for HttpTransport {
-    async fn call(&self, method: &str, params: Value) -> StorageResult<Value> {
+impl HttpTransport {
+    /// Send one request with one token.
+    async fn send_once(
+        &self,
+        method: &str,
+        params: &Value,
+        token: Option<&str>,
+    ) -> Result<Value, CallFailure> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let request = RpcRequest {
             jsonrpc: "2.0",
@@ -153,7 +291,7 @@ impl RpcTransport for HttpTransport {
         };
 
         let mut builder = self.client.post(&self.message_url).json(&request);
-        if let Some(token) = &self.auth_token {
+        if let Some(token) = token {
             // Never logged: tracing below records the method only.
             builder = builder.bearer_auth(token);
         }
@@ -161,7 +299,7 @@ impl RpcTransport for HttpTransport {
         tracing::debug!(method, id, "storage RPC request");
 
         let response = builder.send().await.map_err(|e| {
-            if e.is_timeout() {
+            CallFailure::Other(if e.is_timeout() {
                 StorageError::Remote(format!("parsnip daemon timed out on {method}"))
             } else if e.is_connect() {
                 StorageError::Remote(format!(
@@ -169,32 +307,31 @@ impl RpcTransport for HttpTransport {
                 ))
             } else {
                 StorageError::Remote(format!("request to parsnip daemon failed: {e}"))
-            }
+            })
         })?;
 
         let status = response.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(StorageError::Remote(
-                "parsnip daemon rejected the token; check --auth-token or PARSNIP_AUTH_TOKEN"
-                    .to_string(),
-            ));
+            return Err(CallFailure::Unauthorized);
         }
         if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
-            return Err(StorageError::Remote(format!(
+            return Err(CallFailure::Other(StorageError::Remote(format!(
                 "request too large for the daemon's body limit (method {method})"
-            )));
+            ))));
         }
         if !status.is_success() {
             // Body may be an HTML error page from a proxy, so truncate it.
             let body = response.text().await.unwrap_or_default();
             let snippet: String = body.chars().take(200).collect();
-            return Err(StorageError::Remote(format!(
+            return Err(CallFailure::Other(StorageError::Remote(format!(
                 "parsnip daemon returned HTTP {status}: {snippet}"
-            )));
+            ))));
         }
 
         let envelope: RpcResponse = response.json().await.map_err(|e| {
-            StorageError::Remote(format!("daemon returned a non JSON-RPC body: {e}"))
+            CallFailure::Other(StorageError::Remote(format!(
+                "daemon returned a non JSON-RPC body: {e}"
+            )))
         })?;
 
         if let Some(err) = envelope.error {
@@ -202,30 +339,94 @@ impl RpcTransport for HttpTransport {
             if let Some(data) = err.data {
                 if let Ok(wire) = serde_json::from_value::<WireError>(data) {
                     if wire.kind == "MethodNotFound" {
-                        return Err(StorageError::Remote(format!(
+                        return Err(CallFailure::Other(StorageError::Remote(format!(
                             "the parsnip daemon does not support {method}. \
                              It is likely older than this client; upgrade parsnip on the daemon host."
-                        )));
+                        ))));
                     }
-                    return Err(StorageError::from(wire));
+                    return Err(CallFailure::Other(StorageError::from(wire)));
                 }
             }
-            return Err(StorageError::Remote(err.message));
+            return Err(CallFailure::Other(StorageError::Remote(err.message)));
         }
 
         Ok(envelope.result.unwrap_or(Value::Null))
     }
 }
 
+#[async_trait]
+impl RpcTransport for HttpTransport {
+    async fn call(&self, method: &str, params: Value) -> StorageResult<Value> {
+        let token = self.current_token();
+        match self.send_once(method, &params, token.as_deref()).await {
+            Ok(value) => Ok(value),
+            Err(CallFailure::Other(error)) => Err(error),
+            Err(CallFailure::Unauthorized) => {
+                // HTTP 401 means that the daemon did not run the request, so a second try
+                // cannot apply a change two times.
+                let Some(retry_token) = self.token_for_retry(token.as_deref()) else {
+                    return Err(self.token_rejected());
+                };
+                tracing::info!(
+                    method,
+                    "the daemon refused the token; one retry with the fallback token"
+                );
+                match self.send_once(method, &params, Some(&retry_token)).await {
+                    Ok(value) => Ok(value),
+                    Err(CallFailure::Other(error)) => Err(error),
+                    Err(CallFailure::Unauthorized) => Err(self.token_rejected()),
+                }
+            }
+        }
+    }
+}
+
+/// The capability of a daemon whose `search/query` has the search of 0.3.0.
+pub const CAPABILITY_SEARCH_V2: &str = "search/v2";
+
+/// The capability of a daemon that has `storage/mutate_entity`.
+pub const CAPABILITY_STORAGE_V2: &str = "storage/v2";
+
 /// A [`StorageBackend`] backed by a remote daemon.
 pub struct RemoteStorage {
     transport: Arc<dyn RpcTransport>,
+    /// The capabilities in the `/health` answer of the daemon.
+    capabilities: Vec<String>,
 }
 
 impl RemoteStorage {
     /// Connect to a daemon and verify it speaks this protocol.
     pub async fn connect(base_url: &str, auth_token: Option<String>) -> StorageResult<Self> {
-        let transport = HttpTransport::new(base_url, auth_token)?;
+        Self::connect_with_fallback(base_url, auth_token, None).await
+    }
+
+    /// Connect as [`Self::connect`] does, with a second token for one retry after the
+    /// daemon refuses the first token. See [`HttpTransport::with_fallback_token`] for the
+    /// conditions.
+    pub async fn connect_with_fallback(
+        base_url: &str,
+        auth_token: Option<String>,
+        fallback_token: Option<String>,
+    ) -> StorageResult<Self> {
+        Self::connect_with_options(
+            base_url,
+            ConnectOptions {
+                auth_token,
+                fallback_token,
+                rejected_token_note: None,
+            },
+        )
+        .await
+    }
+
+    /// Connect as [`Self::connect`] does, with all token options.
+    pub async fn connect_with_options(
+        base_url: &str,
+        options: ConnectOptions,
+    ) -> StorageResult<Self> {
+        let transport = HttpTransport::new(base_url, options.auth_token)?
+            .with_fallback_token(options.fallback_token)
+            .with_rejected_token_note(options.rejected_token_note);
 
         let capabilities = transport.fetch_capabilities().await?;
         if !capabilities.iter().any(|c| c == "storage/v1") {
@@ -243,12 +444,36 @@ impl RemoteStorage {
         tracing::debug!(url = base_url, ?capabilities, "connected to parsnip daemon");
         Ok(Self {
             transport: Arc::new(transport),
+            capabilities,
         })
     }
 
     /// Build over an arbitrary transport. Used by tests to bypass HTTP.
+    ///
+    /// The transport goes to a dispatcher of this version, so the storage has all
+    /// capabilities that this client knows.
     pub fn with_transport(transport: Arc<dyn RpcTransport>) -> Self {
-        Self { transport }
+        Self::with_transport_and_capabilities(
+            transport,
+            &["storage/v1", CAPABILITY_STORAGE_V2, CAPABILITY_SEARCH_V2],
+        )
+    }
+
+    /// Build over an arbitrary transport, as a daemon with these capabilities.
+    pub fn with_transport_and_capabilities(
+        transport: Arc<dyn RpcTransport>,
+        capabilities: &[&str],
+    ) -> Self {
+        Self {
+            transport,
+            capabilities: capabilities.iter().map(|c| c.to_string()).collect(),
+        }
+    }
+
+    /// True when the daemon has this capability in its `/health` answer. A daemon that
+    /// is older than the client does not have the newer ones.
+    pub fn has_capability(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|c| c == capability)
     }
 
     /// Run a search on the daemon rather than pulling the corpus to search it locally.
@@ -349,6 +574,26 @@ impl StorageBackend for RemoteStorage {
             )
             .await?,
         )
+    }
+
+    /// One request, so that the daemon does the read and the save under its lock.
+    ///
+    /// A daemon with no `storage/v2` does not have the method. For it the client does the
+    /// read and the save in separate requests, as clients did before 0.3.0. That path can
+    /// lose a change when two clients change one entity at the same time.
+    async fn mutate_entity(
+        &self,
+        mutation: &EntityMutation,
+    ) -> StorageResult<EntityMutationOutcome> {
+        if self.has_capability(CAPABILITY_STORAGE_V2) {
+            let params = serde_json::to_value(mutation)?;
+            return decode(self.call(method::MUTATE_ENTITY, params).await?);
+        }
+        tracing::debug!(
+            entity = %mutation.name,
+            "the daemon has no {CAPABILITY_STORAGE_V2}: read and save in separate requests"
+        );
+        crate::mutation::read_modify_write(self, mutation).await
     }
 
     async fn get_all_entities(&self, project_id: &ProjectId) -> StorageResult<Vec<Entity>> {
@@ -638,5 +883,101 @@ mod tests {
         assert!(RemoteStorage::chunks(&empty).is_empty());
         let one = vec![1u32];
         assert_eq!(RemoteStorage::chunks(&one).len(), 1);
+    }
+
+    #[test]
+    fn loopback_urls_are_recognised() {
+        for url in [
+            "http://127.0.0.1:8787",
+            "http://127.0.0.1",
+            "http://127.8.9.10:1/",
+            "http://localhost:8787",
+            "http://LOCALHOST:8787/path",
+            "http://[::1]:8787",
+        ] {
+            assert!(is_loopback_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn other_urls_are_not_loopback() {
+        for url in [
+            "http://100.64.0.1:8787",
+            "http://192.168.1.10:8787",
+            "http://example.com",
+            "http://localhost.example.com:8787",
+            "http://127.0.0.1.example.com:8787",
+            "http://[2001:db8::1]:8787",
+            "http://0.0.0.0:8787",
+            "not a url",
+            "",
+        ] {
+            assert!(!is_loopback_url(url), "{url}");
+        }
+    }
+
+    fn transport(url: &str, token: Option<&str>, fallback: Option<&str>) -> HttpTransport {
+        HttpTransport::new(url, token.map(str::to_string))
+            .unwrap()
+            .with_fallback_token(fallback.map(str::to_string))
+    }
+
+    #[test]
+    fn fallback_token_is_kept_for_a_loopback_daemon() {
+        assert!(transport("http://127.0.0.1:1", Some("a"), Some("b")).has_fallback_token());
+        assert!(transport("http://localhost:1", Some("a"), Some("b")).has_fallback_token());
+        assert!(transport("http://[::1]:1", None, Some("b")).has_fallback_token());
+    }
+
+    /// The fallback is a local secret. It must not go to a different host.
+    #[test]
+    fn fallback_token_is_ignored_for_a_daemon_on_a_different_host() {
+        assert!(!transport("http://100.64.0.1:8787", Some("a"), Some("b")).has_fallback_token());
+        assert!(!transport("http://example.com", Some("a"), Some("b")).has_fallback_token());
+    }
+
+    #[test]
+    fn fallback_token_is_ignored_when_it_cannot_help() {
+        assert!(!transport("http://127.0.0.1:1", Some("a"), None).has_fallback_token());
+        assert!(!transport("http://127.0.0.1:1", Some("a"), Some("a")).has_fallback_token());
+        assert!(!transport("http://127.0.0.1:1", Some("a"), Some("")).has_fallback_token());
+    }
+
+    #[test]
+    fn retry_takes_the_fallback_one_time_and_keeps_it() {
+        let t = transport("http://127.0.0.1:1", Some("stale"), Some("fresh"));
+
+        assert_eq!(t.token_for_retry(Some("stale")).as_deref(), Some("fresh"));
+        assert_eq!(t.current_token().as_deref(), Some("fresh"));
+        assert!(!t.has_fallback_token());
+
+        // A second refusal has no other token.
+        assert_eq!(t.token_for_retry(Some("fresh")), None);
+
+        // A request that started with the old token gets the token that replaced it.
+        assert_eq!(t.token_for_retry(Some("stale")).as_deref(), Some("fresh"));
+    }
+
+    #[test]
+    fn no_retry_without_a_fallback() {
+        let t = transport("http://127.0.0.1:1", Some("only"), None);
+        assert_eq!(t.token_for_retry(Some("only")), None);
+        assert_eq!(t.current_token().as_deref(), Some("only"));
+    }
+
+    #[test]
+    fn rejection_message_has_the_note_when_there_is_one() {
+        let plain = transport("http://127.0.0.1:1", Some("a"), None);
+        assert_eq!(
+            plain.token_rejected().to_string(),
+            format!("Remote error: {TOKEN_REJECTED}")
+        );
+
+        let with_note = HttpTransport::new("http://192.0.2.10:1", None)
+            .unwrap()
+            .with_rejected_token_note(Some("The token file is not used.".to_string()));
+        let text = with_note.token_rejected().to_string();
+        assert!(text.contains("rejected the token"), "{text}");
+        assert!(text.ends_with("The token file is not used."), "{text}");
     }
 }

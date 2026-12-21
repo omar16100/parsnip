@@ -2,6 +2,7 @@
 
 use clap::{Args, Subcommand};
 
+use crate::commands::not_found::{refused, refused_as_view};
 use crate::view::{emit, CountRow, MutationView, ProjectListView, ProjectRow, ProjectStatsView};
 use crate::{AppContext, Cli};
 
@@ -17,14 +18,14 @@ pub enum ProjectCommands {
     List,
     /// Create a new project
     Create {
-        /// Project name
+        /// Project name. Not empty, and no whitespace at the start or the end
         name: String,
         /// Project description
         // No short form: -d is taken by the global --data-dir.
         #[arg(long)]
         description: Option<String>,
     },
-    /// Set default project
+    /// Has no effect in this version: give -p NAME on each command
     Use {
         /// Project name
         name: String,
@@ -67,15 +68,20 @@ pub async fn run(args: &ProjectArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Res
         }
         ProjectCommands::Create { name, description } => {
             // Check if project already exists
+            // Nothing is created or changed, so this is a refusal with exit code 1, as
+            // `entity add` of an entity that exists. The message goes through the view,
+            // so that `--format json` gives JSON.
             if ctx.storage.get_project(name).await?.is_some() {
-                println!("Project '{}' already exists", name);
-                return Ok(());
+                return Err(refused_as_view(
+                    &format!("Project '{}' already exists", name),
+                    cli.format,
+                ));
             }
 
             // Created through the atomic path rather than minting an id here: if another
             // client created the same name in the meantime, reuse its id instead of
             // rebinding the name and orphaning that client's entities.
-            let mut project = ctx.storage.get_or_create_project(name).await?;
+            let mut project = ctx.project_for_create(name).await?;
             if let Some(desc) = description {
                 if project.description.is_none() {
                     project = project.with_description(desc);
@@ -96,32 +102,28 @@ pub async fn run(args: &ProjectArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Res
         ProjectCommands::Use { name } => {
             // Check if project exists
             if ctx.storage.get_project(name).await?.is_none() {
-                println!(
+                return Err(refused(&format!(
                     "Project '{}' not found. Create it with 'parsnip project create {}'",
                     name, name
-                );
-                return Ok(());
+                )));
             }
 
-            // Save to config file
-            let mut config = crate::config::Config::load();
-            config.default_project = name.clone();
-            config.save()?;
-
-            tracing::info!("Set default project to: {}", name);
-            println!("Default project set to: {}", name);
-            println!(
-                "Config saved to: {}",
-                crate::config::config_file_path().display()
-            );
+            // No command reads `default_project` from the config file: `--project` has a
+            // default value, so the CLI cannot tell "no flag" from `-p default`. The
+            // command printed "Default project set to" and changed nothing for the
+            // commands after it. It now says so, writes nothing and gives exit code 1.
+            return Err(refused(&format!(
+                "'parsnip project use' has no effect in this version: no command reads a \
+                 default project. Give -p {} on each command.",
+                name
+            )));
         }
         ProjectCommands::Delete { name, force } => {
             // Check if project exists
             let project = match ctx.storage.get_project(name).await? {
                 Some(p) => p,
                 None => {
-                    println!("Project '{}' not found", name);
-                    return Ok(());
+                    return Err(refused(&format!("Project '{}' not found", name)));
                 }
             };
 
@@ -129,13 +131,14 @@ pub async fn run(args: &ProjectArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Res
             let entity_count = ctx.storage.get_all_entities(&project.id).await?.len();
             let relation_count = ctx.storage.get_all_relations(&project.id).await?.len();
 
+            // Nothing is deleted with no --force, so the exit code is 1. The two lines are
+            // one refusal: as two writes, a reader that closed the pipe ended the command
+            // with exit code 0 at the first line.
             if !force {
-                println!(
-                    "Project '{}' has {} entities and {} relations",
+                return Err(refused(&format!(
+                    "Project '{}' has {} entities and {} relations\nUse --force to confirm deletion",
                     name, entity_count, relation_count
-                );
-                println!("Use --force to confirm deletion");
-                return Ok(());
+                )));
             }
 
             ctx.storage.delete_project(name).await?;
@@ -159,8 +162,7 @@ pub async fn run(args: &ProjectArgs, cli: &Cli, ctx: &AppContext) -> anyhow::Res
             let project = match ctx.storage.get_project(project_name).await? {
                 Some(p) => p,
                 None => {
-                    println!("Project '{}' not found", project_name);
-                    return Ok(());
+                    return Err(refused(&format!("Project '{}' not found", project_name)));
                 }
             };
 

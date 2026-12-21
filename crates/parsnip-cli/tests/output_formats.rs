@@ -5,17 +5,11 @@
 //! and `--format csv` actually work, which they never did before: `output.rs` was dead code
 //! with "not yet implemented" stubs, so the flag was parsed and ignored everywhere.
 
-use std::process::Command;
-
 use tempfile::TempDir;
 
-fn parsnip(dir: &std::path::Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_parsnip"));
-    cmd.arg("--data-dir").arg(dir).arg("--local");
-    cmd.env_remove("PARSNIP_SERVER")
-        .env_remove("PARSNIP_AUTH_TOKEN");
-    cmd
-}
+mod common;
+
+use common::local as parsnip;
 
 fn run(dir: &std::path::Path, args: &[&str]) -> String {
     let out = parsnip(dir).args(args).output().expect("run parsnip");
@@ -105,10 +99,18 @@ fn entity_get_table_is_unchanged_except_timestamps() {
 #[test]
 fn search_table_is_unchanged() {
     let dir = fixture();
+    // The exact mode was the default until 0.2.0. Its output is the same, byte for byte.
+    assert_eq!(
+        run(dir.path(), &["search", "likes", "--mode", "exact"]),
+        "Search results for 'likes' in default (2 found):\n  \
+         alice (person) [dev, core]\n  bob (person) [dev]\n"
+    );
+    // The default mode is hybrid from 0.3.0, and its results are in rank order: bob is
+    // first because his text is shorter. The format of each line is the same.
     assert_eq!(
         run(dir.path(), &["search", "likes"]),
         "Search results for 'likes' in default (2 found):\n  \
-         alice (person) [dev, core]\n  bob (person) [dev]\n"
+         bob (person) [dev]\n  alice (person) [dev, core]\n"
     );
 }
 

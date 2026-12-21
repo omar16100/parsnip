@@ -4,6 +4,9 @@
 
 pub mod error;
 pub mod exact;
+pub mod filter;
+pub mod query_text;
+pub mod run;
 pub mod traits;
 
 #[cfg(feature = "fuzzy")]
@@ -19,7 +22,13 @@ pub mod hybrid;
 pub mod vector;
 
 pub use error::{SearchError, SearchResult};
-pub use exact::ExactSearchEngine;
+pub use exact::{ExactMatcher, ExactSearchEngine};
+pub use filter::matches_type_and_tags;
+pub use query_text::{limit_query_text, LimitedQuery, MAX_QUERY_CHARS, MAX_QUERY_TERMS};
+pub use run::{
+    peak_parallel_index_searches, run_search, run_search_blocking, run_search_off_thread,
+    MAX_PARALLEL_INDEX_SEARCHES,
+};
 pub use traits::{SearchEngine, SearchHit};
 
 #[cfg(feature = "fuzzy")]

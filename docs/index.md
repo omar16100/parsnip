@@ -27,6 +27,7 @@
 | [27092026_security_deps_plan.md](27092026_security_deps_plan.md) | Plan | Dependabot security alerts: lockfile updates, MSRV 1.88, and the `lru` alert that needs a tantivy upgrade. |
 | [27092026_homebrew_claims_plan.md](27092026_homebrew_claims_plan.md) | Plan | Published docs no longer present a Homebrew install (no formula exists) or other channels that were never shipped. |
 | [27092026_release_0_2_0_plan.md](27092026_release_0_2_0_plan.md) | Plan | Release 0.2.0: release workflow fixes (no swallowed publish errors, formula update actually runs), crate metadata, CHANGELOG, install docs. |
+| [19122026_agent_cli_defects_plan.md](19122026_agent_cli_defects_plan.md) | Plan | CLI defects found in agent use: exit codes for "not found", `entity add` on an existing name, hyphen values, search default and filters, project scope, token file. Review corrections F1 to F12 and G1 to G7: plain-word queries, atomic entity changes under one lock, token file only for loopback, query limits. Version 0.3.0. |
 | [../CHANGELOG.md](../CHANGELOG.md) | Reference | Changes per released version (Keep a Changelog). Release notes are taken from it. |
 | [spec.md](spec.md) | Reference | Original product specification. Performance numbers in it are targets. |
 | [todo.md](todo.md) | Reference | Original phase checklist from the initial build. Current work is tracked in the root [todo.md](../todo.md). |

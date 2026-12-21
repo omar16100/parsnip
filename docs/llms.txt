@@ -6,7 +6,7 @@ Parsnip is a Rust-based knowledge graph that runs entirely on your machine. It s
 
 Key capabilities:
 - Graph-native storage using ReDB (default) or SQLite
-- Search modes: exact, fuzzy, and full-text (Tantivy BM25); `hybrid` is accepted and currently runs full-text
+- Search modes: exact, fuzzy, full-text (Tantivy BM25) and hybrid. From 0.3.0 `hybrid` is the CLI default: the full-text hits in rank order, then each exact match that is not in that list. The query text is plain words, not a query language. In 0.2.0 the default was `exact` and `hybrid` ran full-text
 - Cross-project search without mixing namespaces
 - Graph traversal with BFS, Dijkstra shortest path, and filtered exploration
 - MCP server with 13 tools for AI assistant integration
@@ -46,8 +46,8 @@ Parsnip provides a Model Context Protocol server for AI assistants like Claude D
 ```
 
 Available MCP tools:
-- `search_knowledge` - Search entities with exact/fuzzy/fulltext modes
-- `create_entities` - Create entities with observations and tags
+- `search_knowledge` - Search entities with exact/fuzzy/fulltext/hybrid modes (default: exact)
+- `create_entities` - Create entities with observations and tags (replaces an entity that has the same name)
 - `add_observations` - Add facts to existing entities
 - `create_relations` - Create typed connections between entities
 - `delete_entities` - Remove entities and their relations
@@ -63,11 +63,12 @@ Available MCP tools:
 ## CLI Commands
 
 Entity management:
-- `parsnip entity add NAME -t TYPE -o "observation" --tag TAG`
+- `parsnip entity add NAME -t TYPE -o "observation" --tag TAG` (0.3.0 and later: exit code 1 when NAME is in the project; add `--replace` to replace it)
 - `parsnip entity list --type person --tag engineer`
 - `parsnip entity get NAME`
-- `parsnip entity delete NAME`
+- `parsnip entity delete NAME --force`
 - `parsnip entity observe NAME "new fact"`
+- `parsnip entity update NAME --add-obs "fact" --add-tag TAG`
 
 Relation management:
 - `parsnip relation add FROM TO -t RELATION_TYPE`
@@ -77,14 +78,14 @@ Relation management:
 - `parsnip relation find-path START END --weighted`
 
 Search:
-- `parsnip search "query" --mode exact|fuzzy|fulltext|hybrid`
-- `parsnip search --tag TAG --type TYPE`
-- `parsnip search "query" --all-projects`
+- `parsnip search "query" --mode exact|fuzzy|fulltext|hybrid --limit N` (0.3.0 and later: the default is `hybrid`, an unknown mode is an error, the maximum of `--limit` is 1000)
+- `parsnip search --tag TAG --type TYPE` (0.3.0 and later: `--type` with no query and no tag also works)
+- `parsnip search "query" --all-projects` (0.3.0 and later: each result shows its project as `@project`)
 
 Project management:
 - `parsnip project list`
 - `parsnip project create NAME --description "description"`
-- `parsnip project use NAME`
+- `parsnip project use NAME` (has no effect; give `-p NAME` on each command)
 - `parsnip project stats`
 
 Import/Export:
@@ -99,6 +100,18 @@ Remote mode (0.2.0 and later):
 - `parsnip --local serve -t sse --port 8787` with `PARSNIP_AUTH_TOKEN` set - Start the daemon
 - `parsnip --server http://127.0.0.1:8787 entity list` or `export PARSNIP_SERVER=...` - Use it from the CLI
 - `parsnip serve` with `PARSNIP_SERVER` set - MCP stdio proxy that never opens the database
+- Client token sources (0.3.0 and later), in this order: `--auth-token`, `PARSNIP_AUTH_TOKEN`, the file in `PARSNIP_AUTH_TOKEN_FILE`, the file in the config key `auth_token_file`. The two file sources are used only for a server URL with the host `127.0.0.1`, `::1` or `localhost`
+
+Exit codes and output for scripts and agents (0.3.0 and later):
+- Exit code 0: success. Exit code 2: usage error. Exit code 1: all other failures.
+- "Not found" gives exit code 1. The message is on stdout, for example `Entity 'x' not found in project 'default'`. A second line names the other projects that have the entity: `Found in project: X (use -p X)`.
+- `search`, `entity list` and `relation list` on a project that does not exist print an empty result and `Project 'x' does not exist.` on stderr, with exit code 0. No read command creates a project. Only `entity add`, `project create` and `import` create a project.
+- `entity add` on a name that is in the project, `project create` of a project that exists, `entity delete` and `project delete` with no `--force`, `search` with no query and no filter, and `project use` give exit code 1 with a message on stdout.
+- `entity add`, `entity observe` and `entity update`, and the MCP tools that change an entity, are one step on a daemon of 0.3.0: parallel writers do not lose a change.
+- A search reads 2,000 characters and 64 words of a query at most. A query of only whitespace is no query.
+- Text can start with a hyphen: `-o "--seat 12A"`, `entity observe NAME "--flag is text"`, `search "-MP3"`.
+- A command that succeeds gives exit code 0 when the reader closes the pipe (`parsnip export | head -1`). A failure keeps its exit code (`parsnip entity get nosuch | true` gives 1).
+- In 0.2.0 the "not found" results gave exit code 0, `entity add` replaced an entity that has the same name, and a read command with a new `-p` name created that project.
 
 ## Data Model
 

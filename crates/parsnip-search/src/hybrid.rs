@@ -46,20 +46,21 @@ impl SearchEngine for HybridSearchEngine {
                 let fuzzy_results = self.fuzzy.search(query, entities).await?;
                 let fulltext_results = self.fulltext.search(query, entities).await?;
 
-                // Merge and deduplicate by name
-                let mut seen: HashSet<String> = HashSet::new();
+                // Merge and deduplicate. The key is the project together with the name,
+                // because one name can be in two projects.
+                let mut seen: HashSet<(ProjectId, String)> = HashSet::new();
                 let mut combined = Vec::new();
 
                 // Prioritize fulltext results (typically more relevant)
                 for entity in fulltext_results {
-                    if seen.insert(entity.name.clone()) {
+                    if seen.insert((entity.project_id.clone(), entity.name.clone())) {
                         combined.push(entity);
                     }
                 }
 
                 // Add fuzzy results not already included
                 for entity in fuzzy_results {
-                    if seen.insert(entity.name.clone()) {
+                    if seen.insert((entity.project_id.clone(), entity.name.clone())) {
                         combined.push(entity);
                     }
                 }
